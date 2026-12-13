@@ -6,6 +6,7 @@ export type AudioTrack = {
   duration: number
 }
 export type Clip = {
+  fps: number
   local?: boolean
   id: string
   name: string
@@ -20,6 +21,7 @@ export type Clip = {
   thumbnail: boolean
 }
 export type Config = {
+  timeline?: boolean
   version?: string
   desktop?: boolean
   smartMerge?: boolean
@@ -42,6 +44,8 @@ export type Config = {
   devices: { engine: string; scale: boolean }[]
 }
 export type Plan = {
+  trimmed?: boolean
+  duration: number
   copy: boolean
   copyVideo?: boolean
   partial?: boolean

@@ -1,4 +1,6 @@
 import { cacheRoutes } from './cache.mjs'
+import { segments } from './timeline.mjs'
+import { previewRoutes } from './preview.mjs'
 import { localInputs, pick, selectedPath, videoExtension, validateSource } from './desktop.mjs'
 import express from 'express'
 import { execFileSync } from 'node:child_process'
@@ -37,7 +39,7 @@ async function launcherPort() {
       const config = await response.json()
       if (
         config.storage === storage &&
-        config.version === '1.1.0' &&
+        config.version === '1.2.0' &&
         Array.isArray(config.devices) &&
         Number.isFinite(config.limits?.parallelUploads) &&
         config.deleteResult
@@ -180,10 +182,10 @@ async function main() {
     const ids = req.body?.ids
     check(
       Array.isArray(ids) &&
-        ids.length >= 2 &&
+        ids.length >= 1 &&
         ids.length <= limits.count &&
         new Set(ids).size === ids.length,
-      '请选择 2 至 ' + limits.count + ' 个不同的视频',
+      '请选择 1 至 ' + limits.count + ' 个不同的视频',
     )
     const originals = ids.map((id) => owned(files, id, req))
     check(
@@ -193,11 +195,14 @@ async function main() {
     check(originals.reduce((sum, f) => sum + f.size, 0) <= caps.total, '超出任务大小限制', 413)
     // Snapshot track choices without mutating other previews or running jobs.
     const audioMap = req.body?.audioIndexes || {}
-    const clips = originals.map((f) => {
+    const sources = originals.map((f) => {
       const index = audioMap[f.id] ?? 0
       check(Number.isInteger(index) && (index === 0 || f.audios[index]), '音轨选择无效')
       return { ...f, a: f.audios[index] }
     })
+    const clips = segments(sources, req.body.ranges, limits.count)
+    check(clips.length <= limits.count, '剪辑片段最多 ' + limits.count + ' 个')
+    check(ids.length >= 2 || clips.some((f) => f.trimmed), '请至少添加两个视频，或先裁剪当前视频')
     return { originals, clips, preview: plan(clips, req.body, devices) }
   }
   const remove = (file) => rm(file, { force: true, maxRetries: 3 }).catch(console.error)
@@ -240,7 +245,8 @@ async function main() {
         slots: Math.max(0, limits.count - count),
       },
       devices,
-      version: '1.1.0',
+      version: '1.2.0',
+      timeline: true,
       desktop: desktop(req),
       smartMerge: true,
       nvPresets: ['p6', 'p4', 'p2'],
@@ -409,6 +415,7 @@ async function main() {
     f.info.name = withExt
     res.json(f.info)
   })
+  previewRoutes(app, (req) => owned(files, req.params.id, req))
   app.get('/api/files/:id/thumb', async (req, res) => {
     const file = owned(files, req.params.id, req)
     check(file.info, '文件仍在上传', 409)
@@ -450,7 +457,7 @@ async function main() {
       429,
     )
     let budget = outputBudget(
-      clips.reduce((sum, f) => sum + f.size, 0),
+      originals.reduce((sum, f) => sum + f.size, 0),
       preview.copy,
     )
     const { headroom } = capacity(disk, files, jobs, req.owner, caps)

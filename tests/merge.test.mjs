@@ -190,7 +190,19 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   cookie = undefined
   await call('files/' + ids[0], undefined, 404)
   await call(thumb, undefined, 404)
+  await call('files/' + ids[0] + '/preview', undefined, 404)
   cookie = owner
+  const previewUrl = 'http://127.0.0.1:' + port + '/api/files/' + ids[0]
+  const piece = await fetch(previewUrl + '/preview', { headers: { cookie, range: 'bytes=0-15' } })
+  assert.equal(piece.status, 206)
+  assert.equal((await piece.arrayBuffer()).byteLength, 16)
+  const proxy = await fetch(previewUrl + '/proxy?start=0.2', { headers: { cookie } })
+  assert.equal(proxy.status, 200)
+  assert.equal(Buffer.from(await proxy.arrayBuffer()).toString('ascii', 4, 8), 'ftyp')
+  const wave = await call('files/' + ids[0] + '/waveform')
+  assert.equal(wave.length, 480)
+  assert.ok(Math.max(...wave) > 0)
+  assert.equal((await call('files/' + ids[0] + '/keyframe?start=0.6')).seconds, 0)
   await call('files?name=..%2Ffile.mp4', Buffer.from('a'), 400)
   await call('files?name=bad.mp4', Buffer.from('not media'), 422)
   const mixed = { ids: [ids[0], ids[3]] }
@@ -246,6 +258,115 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   const session = await call('session')
   assert.equal(session.job, undefined)
   assert.equal(session.clips.length, 4)
+  const cuts = {
+    ids: [ids[2], ids[0]],
+    ranges: {
+      [ids[2]]: [
+        { start: 0, end: 0.2 },
+        { start: 0.6, end: 1 },
+      ],
+      [ids[0]]: [{ start: 0.2, end: 0.8 }],
+    },
+  }
+  const preview = await call('plan', cuts)
+  assert.ok(Math.abs(preview.duration - 1.2) < 1e-6)
+  assert.ok(preview.trimmed && !preview.copy && !preview.copyAudio && !preview.copyVideo)
+  assert.ok((await call('plan', { ...cuts, mode: 'copy' })).blocked)
+  await call('jobs', cuts, 409)
+  for (const invalid of [
+    [{ start: -1, end: 1 }],
+    [{ start: 0, end: 1.2 }],
+    [
+      { start: 0, end: 0.5 },
+      { start: 0.4, end: 1 },
+    ],
+    [],
+    [{ start: '0', end: 1 }],
+  ])
+    await call('plan', { ...ordered, ranges: { [ids[2]]: invalid } }, 400)
+  const edited = await finish(await call('jobs', { ...cuts, allowEncode: true }, 202))
+  const output = path.join(dir, 'edited.mp4')
+  await writeFile(output, await call('jobs/' + edited.job.id + '/download'))
+  const media = await probe(output)
+  assert.equal(Number(media.v.nb_frames), 30)
+  assert.ok(Math.abs(media.a.duration - 1.2) < 0.05)
+  const single = await finish(
+    await call(
+      'jobs',
+      { ids: [ids[0]], ranges: { [ids[0]]: [{ start: 0.4, end: 0.8 }] }, engine: 'CPU', allowEncode: true },
+      202,
+    ),
+  )
+  assert.ok(Math.abs(single.job.result.duration - 0.4) < 0.05)
+  // Three different colors and tones reveal an accidental seek to the first frame.
+  const montage = path.join(dir, 'source-abc.mp4')
+  await run(ffmpeg, [
+    '-v',
+    'error',
+    ...['red', 'green', 'blue'].flatMap((color, i) => [
+      '-f',
+      'lavfi',
+      '-i',
+      'color=' + color + ':s=320x180:d=1:r=25',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=duration=1:frequency=' + [330, 660, 990][i],
+    ]),
+    '-filter_complex',
+    '[0:v][1:a][2:v][3:a][4:v][5:a]concat=n=3:v=1:a=1[v][a]',
+    '-map',
+    '[v]',
+    '-map',
+    '[a]',
+    '-c:v',
+    'libx264',
+    '-c:a',
+    'aac',
+    montage,
+  ])
+  const sourceId = (await call('files?name=abc.mp4', await readFile(montage), 201)).id
+  const montageEdit = await finish(
+    await call(
+      'jobs',
+      {
+        ids: [sourceId],
+        ranges: {
+          [sourceId]: [
+            { start: 0.2, end: 0.8 },
+            { start: 2.2, end: 2.8 },
+          ],
+        },
+        allowEncode: true,
+      },
+      202,
+    ),
+  )
+  const editedPath = path.join(dir, 'ac.mp4')
+  await writeFile(editedPath, await call('jobs/' + montageEdit.job.id + '/download'))
+  const rgb = execFileSync(
+    ffmpeg,
+    ['-v', 'error', '-i', editedPath, '-vf', 'scale=1:1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'],
+    { windowsHide: true },
+  )
+  assert.equal(rgb.length, 90)
+  for (let i = 0; i < 30; i++) assert.ok(rgb[i * 3 + (i < 15 ? 0 : 2)] > 200)
+  const pcm = execFileSync(
+    ffmpeg,
+    ['-v', 'error', '-i', editedPath, '-vn', '-ar', '8000', '-ac', '1', '-f', 's16le', 'pipe:1'],
+    { windowsHide: true },
+  )
+  for (const [start, hz] of [
+    [800, 330],
+    [5600, 990],
+  ]) {
+    let edges = 0
+    for (let i = start; i < start + 3200; i++)
+      if (pcm.readInt16LE(2 * i) < 0 && pcm.readInt16LE(2 * i + 2) >= 0) edges++
+    assert.ok(Math.abs(edges / 0.4 - hz) < 8)
+  }
+  await call('files/' + sourceId, undefined, 204, 'DELETE')
+  assert.equal((await call('plan', ordered)).copy, true)
   const quick = await finish(
     await call('jobs', { ...ordered, mode: 'encode', nvPreset: 'p4', allowEncode: true }, 202),
   )

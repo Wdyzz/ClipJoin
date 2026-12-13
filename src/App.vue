@@ -28,6 +28,7 @@ import {
   XCircle,
   ArrowRight,
   MonitorPlay,
+  Scissors,
   GripVertical,
   CircleDashed,
   QrCode,
@@ -37,6 +38,8 @@ import {
   FolderOpen,
 } from 'lucide-vue-next'
 import ClipList from './ClipList.vue'
+import { compact, edited, type Ranges } from './timeline'
+import TimelineEditor from './TimelineEditor.vue'
 import CacheManager from './CacheManager.vue'
 import QRCode from 'qrcode'
 import { api, bytes, clock, collator, type Config, type Plan, type Clip, type Job } from './api'
@@ -51,11 +54,18 @@ const loadedPrefs = (() => {
 })()
 const config = ref<Config>()
 const clips = ref<Clip[]>([])
+const ranges = ref<Ranges>({})
+const editorId = ref('')
+function applyTimeline(order: Clip[], value: Ranges) {
+  clips.value = order
+  ranges.value = compact(order, value)
+  editorId.value = ''
+}
 const busy = ref(false)
 const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p6')
 const hardware = ref<'auto' | 'gpu' | 'cpu'>(loadedPrefs.hardware || 'auto')
 const legacyLocal = computed(
-  () => config.value && !config.value.version && location.hostname === '127.0.0.1',
+  () => config.value && !config.value.timeline && location.hostname === '127.0.0.1',
 )
 const outputDir = computed(() => config.value?.outputDir || 'cache/.runtime-' + (location.port || 3000))
 const help = ref(false),
@@ -104,6 +114,14 @@ async function cleaned(removed: string[]) {
   if (config.value && setup) config.value.limits = setup.limits
 }
 const audioIndexes = ref<Record<string, number>>({})
+function selectedTracks(tracks: Record<string, number>) {
+  const valid: Record<string, number> = {}
+  for (const clip of clips.value) {
+    const i = tracks?.[clip.id]
+    if (Number.isInteger(i) && i > 0 && clip.audios?.[i]) valid[clip.id] = i
+  }
+  return valid
+}
 const running = computed(() => job.value?.status === 'running')
 const deleting = ref(false)
 const locked = computed(() => running.value || submitting.value || deleting.value || choosing.value)
@@ -120,16 +138,18 @@ const strategies = [
   ['encode', '统一编码（高质量转码）'],
 ]
 const ids = computed(() => clips.value.map((c) => c.id))
+const singleCut = computed(() => clips.value.length === 1 && edited(clips.value[0], ranges.value))
 const options = computed(() => {
   const [w, h] = resolution.value.split('x').map(Number)
   return {
     ids: ids.value,
+    ranges: config.value?.timeline ? compact(clips.value, ranges.value) : undefined,
     format: format.value,
     mode: mode.value,
     engine: engine.value,
     hardware: hardware.value,
     nvPreset: nvPreset.value,
-    audioIndexes: audioIndexes.value,
+    audioIndexes: selectedTracks(audioIndexes.value),
     resolution:
       resolution.value === 'auto'
         ? 'auto'
@@ -140,7 +160,7 @@ const options = computed(() => {
 })
 const canStart = computed(
   () =>
-    clips.value.length >= 2 &&
+    (clips.value.length >= 2 || singleCut.value) &&
     !!preview.value &&
     !preview.value.blocked &&
     !loading.value &&
@@ -190,7 +210,7 @@ watch([options, busy], async () => {
   preview.value = undefined
   planError.value = ''
   loading.value = false
-  if (busy.value || clips.value.length < 2) return
+  if (busy.value || (clips.value.length < 2 && !singleCut.value)) return
   loading.value = true
   try {
     const p = await api<Plan>('plan', options.value)
@@ -208,6 +228,18 @@ async function connect() {
     const order = sessionStorage.getItem('order')?.split(',') || []
     const rank = (c: Clip) => (order.includes(c.id) ? order.indexOf(c.id) : Infinity)
     clips.value = session.clips.sort((a, b) => rank(a) - rank(b) || collator.compare(a.name, b.name))
+    if (setup.timeline) {
+      try {
+        ranges.value = compact(clips.value, JSON.parse(sessionStorage.getItem('clipjoin.timeline') || '{}'))
+      } catch {
+        ranges.value = {}
+      }
+      try {
+        audioIndexes.value = selectedTracks(JSON.parse(sessionStorage.getItem('clipjoin.tracks') || '{}'))
+      } catch {
+        audioIndexes.value = {}
+      }
+    }
     job.value = session.job
     // Old instances cache their latest job until expiry even after its file is removed.
     if (!setup.deleteResult && session.job?.id === localStorage.getItem('clipjoin.lastDeleted'))
@@ -221,6 +253,12 @@ async function connect() {
   }
 }
 watch(ids, (list) => sessionStorage.setItem('order', list.join(',')))
+watch([ids, ranges, audioIndexes], () => {
+  if (config.value?.timeline) {
+    sessionStorage.setItem('clipjoin.timeline', JSON.stringify(compact(clips.value, ranges.value)))
+    sessionStorage.setItem('clipjoin.tracks', JSON.stringify(selectedTracks(audioIndexes.value)))
+  }
+})
 onMounted(connect)
 async function poll() {
   if (!job.value || !running.value) return
@@ -418,7 +456,7 @@ async function copyShareUrl() {
       >
     </div>
     <p v-if="legacyLocal" class="note legacy">
-      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持本机极速导入的 v1.1。
+      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持预览与剪辑的 v1.2。
     </p>
     <div class="layout">
       <ClipList
@@ -426,6 +464,8 @@ async function copyShareUrl() {
         v-model:busy="busy"
         v-model:audioIndexes="audioIndexes"
         :config="config"
+        :ranges="ranges"
+        @edit="editorId = $event"
         :locked="locked"
         @limits="config && (config.limits = $event)"
       />
@@ -632,7 +672,13 @@ async function copyShareUrl() {
           </div>
           <button v-if="!running" class="primary start" :disabled="!canStart" @click="start">
             <Combine />{{
-              submitting ? '正在创建任务' : job?.status === 'failed' ? '重试合并' : '开始合并'
+              submitting
+                ? '正在创建任务'
+                : singleCut
+                  ? '导出剪辑'
+                  : job?.status === 'failed'
+                    ? '重试合并'
+                    : '开始合并'
             }}
           </button>
           <button v-else class="secondary start danger" @click="cancel"><XCircle />取消合并</button>
@@ -690,6 +736,16 @@ async function copyShareUrl() {
       >
     </footer>
   </main>
+  <TimelineEditor
+    v-if="editorId"
+    :initial="editorId"
+    :clips="clips"
+    :ranges="ranges"
+    :audio-indexes="audioIndexes"
+    :limit="config?.limits.count || 32"
+    @apply="applyTimeline"
+    @close="editorId = ''"
+  />
   <el-dialog v-model="logs" title="任务日志" width="min(760px,92vw)">
     <pre>{{ log || '暂无日志' }}</pre>
   </el-dialog>
@@ -719,8 +775,16 @@ async function copyShareUrl() {
         极速导入通过系统窗口直接读取原片，合并前请勿移动或修改。拖放会上传副本。在保存位置选择文件夹后，合并完成会自动保存，同名文件自动编号。关闭或刷新页面后需重新选择保存位置。
       </p>
       <p>
-        至少添加两个视频。选择文件夹会包含子目录中的视频。每次最多
+        合并需要至少两个视频，也可以剪辑并导出单个视频。选择文件夹会包含子目录中的视频。每次最多
         {{ config?.limits.count }} 个文件。请在合并结束前保留本页。
+      </p>
+      <h3><Scissors />预览与剪辑</h3>
+      <p>
+        点击「预览与剪辑」或视频缩略图打开剪辑窗口。拖动波形两端设置起止点，或在要去掉的部分前后各分割一次，选中中间片段并删除。
+        拖动时间轴上的文件名可以调整顺序。点击「预览接缝」检查衔接，完成后点击「应用剪辑」。
+      </p>
+      <p>
+        剪辑不会修改原片。实际剪去内容后，导出时会对所有保留片段进行高质量转码。仅调整视频顺序仍可使用无损合并。
       </p>
       <h3><HardDrive />磁盘与上传额度</h3>
       <p v-if="config?.limits.free != null">

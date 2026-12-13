@@ -17,6 +17,7 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
   for (const [i, file] of files.entries()) {
     if (cuda) inputs.push('-hwaccel', 'cuda', '-hwaccel_device', 'gpu', '-hwaccel_output_format', 'cuda')
     if (file.seek) inputs.push('-ss', file.seek.toFixed(6))
+    if (file.trimmed) inputs.push('-t', file.info.duration.toFixed(6))
     const threads = cuda ? 1 : Math.min(16, Math.max(4, Math.floor(cores / Math.min(files.length, 4))))
     inputs.push(...inputFlags, '-threads', String(threads), '-i', file.path)
     const even = (n) => Math.max(2, Math.round(n / 2) * 2)
@@ -24,6 +25,7 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
     const sh = Math.min(h, even(w / file.aspect))
     const scale = gpuScale && (sw !== file.info.width || sh !== file.info.height) ? codec : null
     const video = ['setpts=PTS-STARTPTS']
+    if (file.trimmed) video.push('trim=duration=' + file.info.duration.toFixed(6))
     if (file.v.avg_frame_rate !== file.v.r_frame_rate || Math.abs(file.info.fps - fps) > 1e-6)
       video.push('fps=' + fps.toFixed(6))
     if (cuda && (sw !== file.info.width || sh !== file.info.height)) {

@@ -18,6 +18,12 @@ for (const [name, color] of [
     'lavfi',
     '-i',
     'color=c=' + color + ':s=640x360:d=1',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:duration=1',
+    '-c:a',
+    'aac',
     '-c:v',
     'libx264',
     path.join(dir, 'folder', name + '.mp4'),
@@ -46,7 +52,7 @@ try {
     if (route.request().url().endsWith('name=1.mp4')) await page.waitForTimeout(300)
     await route.continue()
   })
-  page.on('requestfinished', request => {
+  page.on('requestfinished', (request) => {
     if (uploads.test(request.url())) active--
   })
   await page.locator('input[webkitdirectory]').setInputFiles(path.join(dir, 'folder'))
@@ -68,6 +74,62 @@ try {
   const names = () => page.locator('.clip-name span').allTextContents()
   assert.deepEqual(await names(), ['1.mp4', '2.mp4', '10.mp4'])
   await shot('queue')
+  const editor = page.locator('.studio')
+  const action = (name) => editor.getByRole('button', { name, exact: true })
+  await page.getByText('预览与剪辑', { exact: true }).click()
+  await editor.locator('.rail svg').waitFor()
+  await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2)
+  await shot('timeline')
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert.ok(await editor.evaluate((e) => e.scrollWidth <= e.clientWidth))
+  await shot('timeline-mobile')
+  await page.setViewportSize({ width: 1440, height: 940 })
+  await editor.locator('#edit-start').fill('0.2')
+  await editor.locator('#edit-start').press('Enter')
+  assert.equal(await editor.locator('#edit-start').inputValue(), '00:00:00.200')
+  await action('还原').click()
+  const handles = editor.locator('.block-grip')
+  const last = await handles.nth(2).boundingBox()
+  const first = await handles.first().boundingBox()
+  await page.mouse.move(last.x + 8, last.y + 8)
+  await page.mouse.down()
+  await page.mouse.move(first.x + 8, first.y + 8, { steps: 30 })
+  await page.waitForTimeout(250)
+  await page.mouse.up()
+  await page.waitForTimeout(300)
+  assert.equal(await handles.first().getAttribute('title'), '10.mp4')
+  await action('撤销').click()
+  assert.equal(await handles.first().getAttribute('title'), '1.mp4')
+  await action('重做').click()
+  await action('应用剪辑').click()
+  assert.deepEqual(await names(), ['10.mp4', '1.mp4', '2.mp4'])
+  await page.getByText('恢复默认排序').click()
+  await page.getByText('预览与剪辑', { exact: true }).click()
+  await action('预览接缝').click()
+  await editor.locator('h3').filter({ hasText: '2.mp4' }).waitFor()
+  await action('暂停').click()
+  await editor.locator('.pieces button').first().click()
+  const rail = await editor.locator('.rail').boundingBox()
+  const seek = (position) => page.mouse.click(rail.x + rail.width * position, rail.y + rail.height / 2)
+  await seek(0.3)
+  await action('分割').click()
+  await seek(0.7)
+  await action('分割').click()
+  await editor.locator('.pieces button').nth(1).click()
+  await action('删除片段').click()
+  assert.equal(await editor.locator('.pieces button').count(), 4)
+  await action('撤销').click()
+  assert.equal(await editor.locator('.pieces button').count(), 5)
+  await action('重做').click()
+  await action('应用剪辑').click()
+  await page.getByText(/已精确裁剪/).waitFor()
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.getByText(/已精确裁剪/).waitFor()
+  await page.locator('.clip-name img').first().click()
+  await action('还原').click()
+  await action('应用剪辑').click()
+  await page.waitForSelector('.start:enabled')
+  assert.equal(await page.locator('.trimmed').count(), 0)
   const grips = page.locator('.grip')
   const from = await grips.nth(2).boundingBox(),
     to = await grips.first().boundingBox()
@@ -111,6 +173,53 @@ try {
   await page.locator('.el-message-box .el-button--primary').click()
   await page.locator('.clip').first().waitFor({ state: 'detached' })
   await shot('mobile-empty')
+  const mkv = path.join(dir, 'movie.mkv')
+  await run(ffmpeg, [
+    '-v',
+    'error',
+    '-y',
+    '-i',
+    path.join(dir, 'folder', '1.mp4'),
+    '-map',
+    '0:v',
+    '-map',
+    '0:a',
+    '-map',
+    '0:a',
+    '-c',
+    'copy',
+    mkv,
+  ])
+  await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles(mkv)
+  await page.locator('.audio-select').selectOption('1')
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    const row = page.locator('.clip').first()
+    assert.ok(await row.evaluate((e) => e.scrollWidth <= e.clientWidth))
+    const remove = await row.locator('.danger').boundingBox()
+    const audio = await row.locator('.audio-select').boundingBox()
+    assert.ok(audio.x + audio.width <= remove.x)
+  }
+  await page.getByText('预览与剪辑', { exact: true }).click()
+  await editor.locator('.quality').filter({ hasText: '兼容预览' }).waitFor()
+  await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2)
+  await editor.locator('#edit-start').fill('0.2')
+  await editor.locator('#edit-start').press('Enter')
+  await page.waitForFunction(() => {
+    const video = document.querySelector('video')
+    return video?.currentSrc.includes('track=1&start=0.2') && video.readyState >= 2
+  })
+  await action('应用剪辑').click()
+  await page.reload({ waitUntil: 'networkidle' })
+  assert.equal(await page.locator('.audio-select').inputValue(), '1')
+  await page.locator('.segments button').filter({ hasText: 'MP4' }).click()
+  await page.getByRole('button', { name: '导出剪辑' }).click()
+  await page.locator('.result a').waitFor()
+  await deleteButton.click()
+  await page.getByRole('button', { name: '确认删除', exact: true }).click()
+  await page.locator('.job').waitFor({ state: 'detached' })
+  await page.locator('.clip .danger').first().click()
+  await page.locator('.clip').first().waitFor({ state: 'detached' })
   const contents = await readFile(path.join(dir, 'folder', '1.mp4'))
   const dataTransfer = await page.evaluateHandle(
     (data) => {

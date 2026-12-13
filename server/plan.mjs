@@ -97,6 +97,8 @@ export function plan(files, options, devices) {
     a.info.width * a.info.height >= b.info.width * b.info.height ? a : b,
   )
   const reasons = []
+  const trimmed = files.some((f) => f.trimmed)
+  if (trimmed) reasons.push('已精确裁剪，需同步处理画面和音频')
   if (mode === 'encode') reasons.push('已选择统一编码')
   if (resolution !== 'auto') reasons.push('已指定输出分辨率')
   if (files.some((f) => f.info.width !== first.info.width || f.info.height !== first.info.height))
@@ -182,6 +184,7 @@ export function plan(files, options, devices) {
   const duration = files.reduce((sum, f) => sum + f.info.duration, 0)
   // Independent encoders must agree on the frame grid. Short batches cost more to remux.
   const parallel =
+    !trimmed &&
     !blocked &&
     cuda &&
     ['mp4', 'mov'].includes(format) &&
@@ -209,6 +212,7 @@ export function plan(files, options, devices) {
     files.some((f) => f.info.width !== width || f.info.height !== height)
   // Only copy tightly aligned AAC tracks. Explicit durations anchor each audio join to video.
   const copyAudio =
+    !trimmed &&
     !copy &&
     !copyVideo &&
     !blocked &&
@@ -229,6 +233,7 @@ export function plan(files, options, devices) {
   return {
     format,
     copy,
+    trimmed,
     blocked,
     reasons,
     width,

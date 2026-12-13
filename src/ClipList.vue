@@ -17,11 +17,14 @@ import {
   Pencil,
   Check,
   Zap,
+  Scissors,
 } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
+import { kept, edited, stamp, type Ranges } from './timeline'
 import { api, bytes, clock, collator, extensions, upload, type Clip, type Config } from './api'
 
 const props = defineProps<{
+  ranges: Ranges
   config?: Config
   locked: boolean
   audioIndexes?: Record<string, number>
@@ -29,12 +32,23 @@ const props = defineProps<{
 const clips = defineModel<Clip[]>({ required: true })
 const busy = defineModel<boolean>('busy', { required: true })
 const emit = defineEmits<{
+  edit: [id: string]
   limits: [value: Config['limits']]
   'update:audioIndexes': [value: Record<string, number>]
 }>()
 const fileInput = ref<HTMLInputElement>()
 const folderInput = ref<HTMLInputElement>()
 const manual = ref(false)
+watch(
+  () => clips.value.map((c) => c.id),
+  () => {
+    if (!clips.value.length) manual.value = false
+    else if (
+      clips.value.some((clip, i) => i > 0 && collator.compare(clips.value[i - 1].name, clip.name) > 0)
+    )
+      manual.value = true
+  },
+)
 watch(
   () => props.config,
   () => {
@@ -50,6 +64,8 @@ const percent = ref(0)
 const disabled = computed(() => busy.value || props.locked || !props.config)
 const total = computed(() => clips.value.reduce((s, f) => s + f.size, 0))
 const duration = computed(() => clips.value.reduce((s, f) => s + f.duration, 0))
+const keptDuration = computed(() => clips.value.reduce((s, f) => s + kept(f, props.ranges), 0))
+const hasCuts = computed(() => duration.value - keptDuration.value > 1e-8)
 const limits = computed(() => props.config?.limits)
 const stale = ref(false)
 let revision = 0
@@ -397,6 +413,12 @@ async function removeByIds(ids: string[]) {
         />
       </div>
       <div v-if="clips.length" class="clip-table">
+        <div v-if="config?.timeline" class="edit-launch">
+          <button class="secondary" :disabled="disabled" @click="emit('edit', clips[0].id)">
+            <Scissors />预览与剪辑
+          </button>
+          <span>{{ hasCuts ? '已剪去 ' + stamp(duration - keptDuration) : '调整起止点，试听拼接处' }}</span>
+        </div>
         <div class="row cols">
           <span></span><span>序号</span><span>文件名</span><span>格式</span><span>分辨率</span
           ><span>时长</span><span>大小</span
@@ -429,6 +451,9 @@ async function removeByIds(ids: string[]) {
                   :src="'/api/files/' + c.id + '/thumb'"
                   alt=""
                   loading="lazy"
+                  :class="{ playable: config?.timeline }"
+                  :title="config?.timeline ? '预览与剪辑 ' + c.name : undefined"
+                  @click="!disabled && config?.timeline && emit('edit', c.id)"
                   decoding="async"
                   fetchpriority="low"
                   @error="c.thumbnail = false"
@@ -457,11 +482,14 @@ async function removeByIds(ids: string[]) {
                 </template>
               </div>
               <span>{{ c.format }}</span><span>{{ c.width }}×{{ c.height }}</span
-              ><span>{{ clock(c.duration) }}</span
+              ><span :class="{ trimmed: edited(c, ranges) }" :title="'原始时长 ' + stamp(c.duration)">{{
+                edited(c, ranges) ? stamp(kept(c, ranges)).slice(0, -2) : clock(c.duration)
+              }}</span
               ><span>{{ bytes(c.size) }}</span>
               <select
                 v-if="(c.audios?.length || 0) > 1"
                 class="audio-select"
+                :aria-label="c.name + ' 的音轨'"
                 :disabled="disabled"
                 :value="props.audioIndexes?.[c.id] ?? 0"
                 @change="
@@ -475,7 +503,7 @@ async function removeByIds(ids: string[]) {
                 "
               >
                 <option v-for="(t, i) in c.audios" :key="t.index" :value="i">
-                  {{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}
+                    音轨 {{ Number(i) + 1 }} · {{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}
                 </option>
               </select>
               <button
@@ -496,7 +524,8 @@ async function removeByIds(ids: string[]) {
         ><Film />共 <b>{{ clips.length }}</b> 个视频</span
       >
       <span
-        ><Clock3 />总时长 <b>{{ clock(duration) }}</b></span
+        ><Clock3 />{{ hasCuts ? '剪辑后' : '总时长' }}
+        <b>{{ hasCuts ? stamp(keptDuration) : clock(duration) }}</b></span
       >
       <span
         ><HardDrive />总大小 <b>{{ bytes(total) }}</b></span
