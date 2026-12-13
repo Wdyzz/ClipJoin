@@ -3,6 +3,7 @@ dist/
 tools/
 .data/
 .data-*/
+cache/
 *.log
 .env
 .env.*

@@ -12,7 +12,10 @@ export type Clip = {
 export type Config = {
   deleteResult?: boolean
   nvPresets?: string[]
+  storage?: string
+  outputDir?: string
   limits: {
+    parallelUploads?: number
     file: number
     total: number
     count: number
@@ -33,8 +36,10 @@ export type Plan = {
   reasons: string[]
   acceleration: string
   encoder: string
-  nvPreset?: 'p4' | 'p6'
+  nvPreset?: 'p2' | 'p4' | 'p6'
+  codec: string
   cuda: boolean
+  decode?: 'gpu' | 'cpu'
   copyAudio: boolean
   gpuScale: boolean
   warning: string

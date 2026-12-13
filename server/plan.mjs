@@ -53,8 +53,9 @@ function mismatch(files, stream, fields) {
 }
 
 export function plan(files, options, devices) {
-  const { format = 'mp4', mode = 'auto', resolution = 'auto', engine = 'auto', nvPreset = 'p6' } = options
-  check(['p4', 'p6'].includes(nvPreset), '未知 NVENC 预设')
+  const { format = 'mp4', mode = 'auto', resolution = 'auto', engine = 'auto', hardware = 'auto', nvPreset = 'p6' } = options
+  check(['p2', 'p4', 'p6'].includes(nvPreset), '未知 NVENC 预设')
+  check(['auto', 'gpu', 'cpu'].includes(hardware), '未知处理方式')
   check(typeof format === 'string' && Object.hasOwn(containers, format), '未知容器格式')
   check(['auto', 'copy', 'encode'].includes(mode), '未知合并策略')
   check(['auto', 'CPU', ...devices.map((d) => d.engine)].includes(engine), '不可用的加速器')
@@ -116,8 +117,15 @@ export function plan(files, options, devices) {
   const hasAudio = files.some((f) => f.a)
   const fps = Math.max(...files.map((f) => f.info.fps))
   check(copy || (fps >= 1 && fps <= 240), '转码支持 1 至 240 fps')
+  const needsRate = files.some(
+    (f) => f.v.avg_frame_rate !== f.v.r_frame_rate || Math.abs(f.info.fps - fps) > 1e-6,
+  )
+  // In auto mode do not force GPU frames when a software frame-rate filter is required:
+  // NVDEC frames would be downloaded and uploaded again for every frame.
+  const hwPath = hardware !== 'cpu' && !(hardware === 'auto' && needsRate)
   // Keep decoder surfaces bounded. Unsupported streams stay on the existing mixed path.
   const cuda = !!(
+    hwPath &&
     codec === 'NVENC' &&
     device.cuda &&
     files.length <= 6 &&
@@ -161,6 +169,7 @@ export function plan(files, options, devices) {
     codec,
     nvPreset: codec === 'NVENC' ? nvPreset : undefined,
     cuda,
+    decode: copy ? undefined : cuda ? 'gpu' : 'cpu',
     copyAudio,
     encoder: copy ? first.info.codec : encoders[codec][0],
     acceleration: copy
@@ -171,6 +180,7 @@ export function plan(files, options, devices) {
           ? 'CPU 编码'
           : 'CPU 回退' + (codec === 'VP9' ? ' · VP9' : ''),
     gpuScale: !!(
+      hwPath &&
       useGPU &&
       device.scale &&
       files.some((f) => f.info.width !== width || f.info.height !== height)

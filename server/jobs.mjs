@@ -1,8 +1,10 @@
 import { mkdir, writeFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
+import { availableParallelism } from 'node:os'
 import { encoders, deviceArgs, scaleFilter, inputFlags, run, probe, ffmpeg } from './media.mjs'
 
 const concatInput = ['-f', 'concat', '-safe', '0', '-protocol_whitelist', 'file', '-i', 'list.txt']
+const cores = availableParallelism()
 
 function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
   const { width: w, height: h, hasAudio, fps, format } = plan
@@ -12,7 +14,8 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
   let labels = ''
   for (const [i, file] of files.entries()) {
     if (cuda) inputs.push('-hwaccel', 'cuda', '-hwaccel_device', 'gpu', '-hwaccel_output_format', 'cuda')
-    inputs.push(...inputFlags, '-threads', cuda ? '1' : files.length <= 3 ? '6' : '2', '-i', file.path)
+    const threads = cuda ? 1 : Math.min(16, Math.max(4, Math.floor(cores / Math.min(files.length, 4))))
+    inputs.push(...inputFlags, '-threads', String(threads), '-i', file.path)
     const even = (n) => Math.max(2, Math.round(n / 2) * 2)
     const sw = Math.min(w, even(h * file.aspect))
     const sh = Math.min(h, even(w / file.aspect))
@@ -58,7 +61,7 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
         : []),
     ...inputs,
     '-filter_complex_threads',
-    '4',
+    String(Math.min(16, Math.max(4, cores - 2))),
     '-filter_complex',
     filters.join(';'),
     '-map',
@@ -85,7 +88,14 @@ export async function execute(job, files, dir) {
   async function encode(codec, gpuScale, cuda = false, copyAudio = false) {
     state.stage = p.copy
       ? '无损直接拼接'
-      : '高质量转码 · ' + (cuda ? 'NVDEC 硬解' : gpuScale ? 'GPU 缩放' : '等比适配')
+      : '高质量转码 · ' +
+        (cuda
+          ? 'NVDEC 硬解'
+          : gpuScale
+            ? 'GPU 缩放'
+            : ['NVENC', 'QSV', 'AMF', 'VideoToolbox'].includes(codec)
+              ? 'CPU 解码 + ' + codec + ' 编码'
+              : 'CPU 编码')
     if (copyAudio) state.stage += ' · 音频直拷'
     if (codec === 'NVENC') state.stage += ' · ' + p.nvPreset.toUpperCase()
     state.speed = 0
@@ -130,7 +140,6 @@ export async function execute(job, files, dir) {
         ...operation,
         '-map_chapters',
         '-1',
-        ...(['mov', 'mp4'].includes(p.format) ? ['-movflags', '+faststart'] : []),
         output,
       ],
       { ...opts, progress, timeout: 24 * 3600000 },
@@ -139,14 +148,15 @@ export async function execute(job, files, dir) {
   try {
     await mkdir(cwd)
     if (p.copy || p.copyAudio) {
-      // Only internal UUIDs enter the manifest. Paths are relative to this job.
+      // Only internal UUIDs enter the manifest. Uploads may sit in a date folder
+      // outside the task directory, so resolve each path relative to this job.
       await writeFile(
         path.join(cwd, 'list.txt'),
         files
           .map(
             (f) =>
-              "file '../" +
-              path.basename(f.path) +
+              "file '" +
+              path.relative(cwd, f.path).split(path.sep).join('/') +
               "'" +
               (p.copyAudio ? '\nduration ' + f.info.duration.toFixed(6) : ''),
           )

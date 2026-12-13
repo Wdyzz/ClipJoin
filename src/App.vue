@@ -37,9 +37,13 @@ import { api, bytes, clock, collator, type Config, type Plan, type Clip, type Jo
 const config = ref<Config>()
 const clips = ref<Clip[]>([])
 const busy = ref(false)
-const nvPreset = ref<'p4' | 'p6'>('p6')
+const nvPreset = ref<'p2' | 'p4' | 'p6'>('p6')
+const hardware = ref<'auto' | 'gpu' | 'cpu'>('auto')
 const legacyLocal = computed(
-  () => config.value && config.value.limits.free == null && location.hostname === '127.0.0.1',
+  () => config.value && !config.value.limits.parallelUploads && location.hostname === '127.0.0.1',
+)
+const outputDir = computed(
+  () => config.value?.outputDir || 'cache/.runtime-' + (location.port || 3000),
 )
 const help = ref(false),
   logs = ref(false),
@@ -81,6 +85,7 @@ const options = computed(() => {
     format: format.value,
     mode: mode.value,
     engine: engine.value,
+    hardware: hardware.value,
     nvPreset: nvPreset.value,
     resolution:
       resolution.value === 'auto'
@@ -107,6 +112,7 @@ const eta = computed(() => {
 })
 function reset() {
   nvPreset.value = 'p6'
+  hardware.value = 'auto'
   format.value = 'mp4'
   mode.value = engine.value = resolution.value = 'auto'
   width.value = 1920
@@ -142,7 +148,8 @@ async function connect() {
     // Old instances cache their latest job until expiry even after its file is removed.
     if (!setup.deleteResult && session.job?.id === localStorage.getItem('clipjoin.lastDeleted'))
       job.value = undefined
-    nvPreset.value = session.job?.plan.nvPreset ?? 'p6'
+    const preset = session.job?.plan.nvPreset
+    nvPreset.value = preset === 'p2' || preset === 'p4' || preset === 'p6' ? preset : 'p6'
     config.value = setup
     if (running.value) void poll()
   } catch {
@@ -275,7 +282,7 @@ async function deleteResult() {
       >
     </div>
     <p v-if="legacyLocal" class="note legacy">
-      <Info />当前窗口使用旧版固定限额。双击 start.cmd 可打开自动计算磁盘额度的新版。
+      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持并行上传和按需加载缩略图的新版。
     </p>
     <div class="layout">
       <ClipList
@@ -372,6 +379,38 @@ async function deleteResult() {
               <el-option value="CPU" label="仅使用 CPU" />
             </el-select>
           </div>
+          <div
+            v-if="preview && !preview.copy && !preview.blocked && preview.codec !== 'CPU' && preview.codec !== 'VP9'"
+            class="field"
+          >
+            <label>处理方式</label>
+            <div class="segments">
+              <button
+                :disabled="locked"
+                :aria-pressed="hardware === 'auto'"
+                title="需要补帧/改帧率时自动改用 CPU 解码，避免显存往返"
+                @click="hardware = 'auto'"
+              >
+                自动
+              </button>
+              <button
+                :disabled="locked"
+                :aria-pressed="hardware === 'gpu'"
+                title="强制使用 NVDEC 与 GPU 缩放，占用显卡更多"
+                @click="hardware = 'gpu'"
+              >
+                GPU 优先
+              </button>
+              <button
+                :disabled="locked"
+                :aria-pressed="hardware === 'cpu'"
+                title="解码、缩放与补帧交给 CPU 多线程，GPU 只负责编码"
+                @click="hardware = 'cpu'"
+              >
+                CPU 优先
+              </button>
+            </div>
+          </div>
           <div v-if="preview?.nvPreset && !preview.blocked" class="field">
             <label>NVENC 转码速度</label>
             <div class="segments">
@@ -380,6 +419,9 @@ async function deleteResult() {
               </button>
               <button :disabled="locked" :aria-pressed="nvPreset === 'p4'" @click="nvPreset = 'p4'">
                 速度优先 P4
+              </button>
+              <button :disabled="locked" :aria-pressed="nvPreset === 'p2'" @click="nvPreset = 'p2'">
+                极速 P2
               </button>
             </div>
           </div>
@@ -395,9 +437,15 @@ async function deleteResult() {
               <div>
                 {{ preview.reasons.join('，') }} ·
                 {{ preview.cuda ? 'NVDEC 硬解 · NVENC 编码' : preview.acceleration
+                }}{{ !preview.cuda && preview.decode === 'cpu' && preview.codec !== 'CPU'
+                  ? ' · CPU 解码'
+                  : ''
                 }}{{ preview.gpuScale ? ' · GPU 缩放' : '' }}{{ preview.copyAudio ? ' · 音频直拷' : '' }}
               </div>
-              <div v-if="preview.nvPreset === 'p4'">P4 保持 CQ 16，编码更快，细节和文件大小可能变化。</div>
+              <div v-if="preview.nvPreset === 'p2'">P2 为极速预设，保持 CQ 16，编码更快，文件会更大。</div>
+              <div v-else-if="preview.nvPreset === 'p4'">
+                P4 保持 CQ 16，编码更快，细节和文件大小可能变化。
+              </div>
               <div v-if="preview.warning">{{ preview.warning }}</div>
             </div>
             <div v-else-if="preview">可无损直接合并，无需重新编码或 GPU 加速。</div>
@@ -456,7 +504,10 @@ async function deleteResult() {
       </div>
     </div>
     <footer class="privacy">
-      <ShieldCheck />文件仅在当前服务器处理，闲置 {{ config?.limits.hours || 2 }} 小时后自动清理
+      <span class="privacy-line">
+        <ShieldCheck />文件仅在当前服务器处理，闲置 {{ config?.limits.hours || 2 }} 小时后自动清理
+      </span>
+      <span class="privacy-line">合并后的视频保存在：<code>{{ outputDir }}</code></span>
     </footer>
   </main>
   <el-dialog v-model="logs" title="任务日志" width="min(760px,92vw)">
@@ -486,8 +537,10 @@ async function deleteResult() {
       </p>
       <h3><Zap />硬件加速</h3>
       <p>
-        无损拼接无需 GPU。支持的素材会使用 NVDEC 硬解和 CUDA 缩放。NVENC 默认画质优先 P6，可选速度优先
-        P4，两者都使用 CQ 16。兼容的 AAC 音轨直接保留。硬件处理失败时自动回退。WebM 转码使用 CPU 编码 VP9。
+        无损拼接无需 GPU。支持的素材会使用 NVDEC 硬解和 CUDA 缩放。需要补帧或统一帧率时，「自动」会改用 CPU
+        解码与缩放，再交给 NVENC 编码，避免显存与内存之间逐帧往返；也可以手动选择 GPU 优先或 CPU 优先。NVENC
+        默认画质优先 P6，可选速度优先 P4 或极速 P2，三者都使用 CQ 16。兼容的 AAC 音轨直接保留。硬件处理失败时自动回退。WebM
+        转码使用 CPU 编码 VP9。
       </p>
     </div>
   </el-dialog>

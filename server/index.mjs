@@ -6,7 +6,8 @@ import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { createWriteStream } from 'node:fs'
 import { mkdir, rm, readdir, stat, statfs } from 'node:fs/promises'
-import { detect, probe, root, inputFlags, ffmpeg, run } from './media.mjs'
+import { detect, probe, root } from './media.mjs'
+import { getThumbnail } from './thumbnails.mjs'
 import { plan, filename, check } from './plan.mjs'
 import { execute } from './jobs.mjs'
 import { capacity, diskSpace, MiB, outputBudget } from './capacity.mjs'
@@ -18,18 +19,25 @@ function limit(name, fallback) {
 }
 const host = process.env.HOST || '127.0.0.1'
 const autoOpen = process.platform === 'win32' && process.argv.includes('--open')
+// Bump this whenever the on-disk layout changes; old instances must not be reused.
+const storage = 'cache-v1'
 // Leave a previous instance and its in-memory downloads intact during a local upgrade.
 async function launcherPort() {
   if (!autoOpen || host !== '127.0.0.1' || process.env.PORT || process.env.DATA_DIR) return 3000
   let vacant
-  for (const candidate of [3000, 3001, 3002]) {
+  for (const candidate of [3000, 3001, 3002, 3003]) {
     try {
       const response = await fetch('http://127.0.0.1:' + candidate + '/api/config', {
         signal: AbortSignal.timeout(1500),
         redirect: 'error',
       })
       const config = await response.json()
-      if (Array.isArray(config.devices) && Number.isFinite(config.limits?.remaining) && config.deleteResult)
+      if (
+        config.storage === storage &&
+        Array.isArray(config.devices) &&
+        Number.isFinite(config.limits?.parallelUploads) &&
+        config.deleteResult
+      )
         return candidate
     } catch (err) {
       if (err.cause?.code === 'ECONNREFUSED') vacant ??= candidate
@@ -83,16 +91,26 @@ const caps = {
   storage: optionalBytes('STORAGE_MB'),
 }
 const limits = {
+  parallelUploads: 4,
   count: limit('MAX_FILES', 32),
   jobs: limit('MAX_JOBS', 2),
   hours: limit('TTL_HOURS', 2),
 }
 const ttl = limits.hours * 3600000
-const dir = path.resolve(process.env.DATA_DIR || path.join(root, port === 3000 ? '.data' : '.data-' + port))
+// Everything the app writes lives under one visible cache folder: date folders for
+// uploads, and a per-port runtime folder for task scratch files and finished videos.
+const cacheRoot = path.resolve(process.env.CACHE_DIR || path.join(root, 'cache'))
+const dir = path.resolve(process.env.DATA_DIR || path.join(cacheRoot, '.runtime-' + port))
+await mkdir(cacheRoot, { recursive: true })
 await mkdir(dir, { recursive: true })
 const devices = await detect()
 const files = new Map(),
   jobs = new Map()
+const pad = (n) => String(n).padStart(2, '0')
+function uploadFolder() {
+  const now = new Date()
+  return path.join(cacheRoot, now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()))
+}
 async function readDisk() {
   try {
     return await statfs(dir)
@@ -145,6 +163,8 @@ function selection(req) {
 const remove = (file) => rm(file, { force: true, maxRetries: 3 }).catch(console.error)
 async function forget(f) {
   files.delete(f.id)
+  f.thumbnailController?.abort()
+  if (f.thumbnailTask) await f.thumbnailTask
   await Promise.all([remove(f.path), remove(f.thumb)])
 }
 let uploads = 0
@@ -168,7 +188,9 @@ app.get('/api/config', async (req, res) => {
       slots: Math.max(0, limits.count - count),
     },
     devices,
-    nvPresets: ['p6', 'p4'],
+    nvPresets: ['p6', 'p4', 'p2'],
+    storage,
+    outputDir: dir,
     deleteResult: true,
   })
 })
@@ -198,7 +220,7 @@ app.post('/api/files', async (req, res) => {
   // Check and reserve in one event-loop turn, before accepting any request bytes.
   const space = capacity(await readDisk(), files, jobs, req.owner, caps)
   check(space.count < limits.count && files.size < 512, '文件数达到上限，请先移除文件', 413)
-  check(uploads < 4, '上传服务繁忙，请稍后重试', 429)
+  check(uploads < limits.parallelUploads, '上传服务繁忙，请稍后重试', 429)
   check(size <= caps.file && space.used + size <= caps.total, '超过手动配置的上传上限', 413)
   check(
     size <= space.remaining,
@@ -207,50 +229,27 @@ app.post('/api/files', async (req, res) => {
   )
   check(size <= space.file, '当前单个文件上限为 ' + mb(space.file), 413)
   const id = randomUUID()
+  const folder = uploadFolder()
   const f = {
     id,
     owner: req.owner,
     size,
-    path: path.join(dir, id + '.media'),
-    thumb: path.join(dir, id + '.jpg'),
+    path: path.join(folder, port + '-' + id + '.media'),
+    thumb: path.join(folder, port + '-' + id + '.jpg'),
     refs: 0,
   }
   files.set(id, f)
   uploads++
   try {
-    f.writer = createWriteStream(f.path, { flags: 'wx' })
+    await mkdir(folder, { recursive: true })
+    // Batch socket chunks into larger writes, with backpressure for slow volumes.
+    f.writer = createWriteStream(f.path, { flags: 'wx', highWaterMark: 2 * MiB })
     await pipeline(req, f.writer)
     check((await stat(f.path)).size === size, '上传不完整')
     const media = await probe(f.path)
-    const thumbnail = await run(
-      ffmpeg,
-      [
-        '-v',
-        'error',
-        '-nostdin',
-        ...inputFlags,
-        '-threads',
-        '2',
-        '-i',
-        f.path,
-        '-map',
-        '0:' + media.v.index,
-        '-frames:v',
-        '1',
-        '-vf',
-        'scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:-1:-1',
-        '-update',
-        '1',
-        f.thumb,
-      ],
-      { timeout: 10000 },
-    ).then(
-      () => true,
-      () => false,
-    )
     delete f.writer
     Object.assign(f, media, { touched: Date.now() })
-    Object.assign(f.info, { id, name, thumbnail, format: path.extname(name).slice(1).toUpperCase() })
+    Object.assign(f.info, { id, name, thumbnail: true, format: path.extname(name).slice(1).toUpperCase() })
     res.status(201).json(f.info)
   } catch (err) {
     await forget(f)
@@ -262,9 +261,13 @@ app.post('/api/files', async (req, res) => {
   }
 })
 app.get('/api/files/:id', (req, res) => res.json(owned(files, req.params.id, req).info))
-app.get('/api/files/:id/thumb', (req, res) =>
-  res.sendFile(owned(files, req.params.id, req).thumb, { dotfiles: 'allow' }),
-)
+app.get('/api/files/:id/thumb', async (req, res) => {
+  const file = owned(files, req.params.id, req)
+  check(file.info, '文件仍在上传', 409)
+  const ready = await getThumbnail(file)
+  if (!ready || !files.has(file.id)) return res.sendStatus(204)
+  res.sendFile(file.thumb, { dotfiles: 'allow' })
+})
 app.delete('/api/files/:id', async (req, res) => {
   const f = owned(files, req.params.id, req)
   check(f.info && !f.refs, '文件正在使用', 409)
@@ -417,6 +420,18 @@ async function clean() {
     if (files.has(id) || jobs.has(id)) continue
     const file = path.join(dir, name)
     if ((await stat(file)).mtimeMs < cutoff) await rm(file, { force: true, recursive: !!match[1] })
+  }
+  // Sweep this port's uploads in the shared date folders, leaving other instances alone.
+  const owned = new RegExp('^' + port + '-([\\da-f-]{36})\\.(?:media|jpg)$')
+  for (const day of await readdir(cacheRoot).catch(() => [])) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue
+    const folder = path.join(cacheRoot, day)
+    for (const name of await readdir(folder).catch(() => [])) {
+      const match = owned.exec(name)
+      if (!match || files.has(match[1])) continue
+      const file = path.join(folder, name)
+      if ((await stat(file).catch(() => null))?.mtimeMs < cutoff) await rm(file, { force: true })
+    }
   }
 }
 await clean()

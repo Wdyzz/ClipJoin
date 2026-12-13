@@ -82,6 +82,40 @@ function pick(event: Event) {
   input.value = ''
   void add(files)
 }
+type FolderPicker = (options?: {
+  id?: string
+  mode?: 'read' | 'readwrite'
+}) => Promise<FileSystemDirectoryHandle>
+async function collectVideos(handle: FileSystemDirectoryHandle, files: File[]) {
+  for await (const entry of handle.values()) {
+    if (entry.kind === 'directory') {
+      await collectVideos(entry as FileSystemDirectoryHandle, files)
+    } else if (extensions.includes(entry.name.split('.').pop()?.toLowerCase() || '')) {
+      files.push(await (entry as FileSystemFileHandle).getFile())
+    }
+  }
+}
+async function pickFolder() {
+  if (disabled.value) return
+  // Folder upload through <input webkitdirectory> makes browsers show an extra
+  // "upload all files from ...?" confirmation. The File System Access API reads
+  // the folder directly, so the chosen videos go straight into the upload queue.
+  const picker = (window as unknown as { showDirectoryPicker?: FolderPicker }).showDirectoryPicker
+  if (!picker) return folderInput.value?.click()
+  try {
+    const handle = await picker.call(window, { id: 'clipjoin-folder', mode: 'read' })
+    const files: File[] = []
+    await collectVideos(handle, files)
+    if (!files.length) {
+      ElMessage.warning('没有找到支持的视频文件')
+      return
+    }
+    await add(files)
+  } catch (error) {
+    if ((error as DOMException)?.name === 'AbortError') return
+    ElMessage.error('无法读取文件夹，请重试')
+  }
+}
 async function add(files: File[]) {
   hovering.value = false
   if (disabled.value || !props.config) return
@@ -91,7 +125,6 @@ async function add(files: File[]) {
   if (!input.length) return ElMessage.warning('没有找到支持的视频文件')
   const size = input.reduce((s, f) => s + f.size, 0)
   busy.value = true
-  let loaded = 0
   const failed: string[] = []
   try {
     const current = await readLimits()
@@ -109,17 +142,46 @@ async function add(files: File[]) {
       return ElMessage.warning(
         oversized.name + ' 为 ' + bytes(oversized.size) + '，超过当前单文件上限 ' + bytes(current.file),
       )
-    for (const [i, file] of input.entries()) {
-      pending.value = '上传与探测 ' + (i + 1) + ' / ' + input.length + '　' + file.name
-      try {
-        const clip = await upload(file, (n) => (percent.value = Math.floor(((loaded + n) / size) * 100)))
-        const next = [...clips.value, clip]
-        clips.value = manual.value ? next : next.sort((a, b) => collator.compare(a.name, b.name))
-      } catch (e) {
-        failed.push(file.name + ' · ' + (e as Error).message)
-      }
-      loaded += file.size
+    const parallel = Math.min(input.length, current.parallelUploads ?? 1, 4)
+    const base = [...clips.value]
+    const added = new Array<Clip>(input.length)
+    const loaded = input.map(() => 0)
+    const start = performance.now()
+    let cursor = 0,
+      settled = 0,
+      lastUpdate = 0
+    function report(force = false) {
+      const now = performance.now()
+      if (!force && now - lastUpdate < 100) return
+      lastUpdate = now
+      const sent = loaded.reduce((sum, n) => sum + n, 0)
+      percent.value = Math.min(99, Math.floor((100 * sent) / Math.max(1, size)))
+      const speed = sent && now - start >= 250 ? ' · ' + bytes((sent * 1000) / (now - start)) + '/s' : ''
+      const stage = sent === size ? '正在探测' : parallel > 1 ? '并行上传' : '正在上传'
+      pending.value = stage + ' · 已处理 ' + settled + ' / ' + input.length + speed
     }
+    async function worker() {
+      while (cursor < input.length) {
+        const i = cursor++
+        const file = input[i]
+        try {
+          added[i] = await upload(file, (n) => {
+            loaded[i] = n
+            report()
+          })
+          loaded[i] = file.size
+          // Rebuild from the original order even when several requests finish together.
+          const next = base.concat(added.filter(Boolean))
+          clips.value = manual.value ? next : next.sort((a, b) => collator.compare(a.name, b.name))
+        } catch (e) {
+          failed.push(file.name + ' · ' + (e as Error).message)
+        }
+        settled++
+        report(true)
+      }
+    }
+    report(true)
+    await Promise.all(Array.from({ length: parallel }, worker))
   } finally {
     busy.value = false
     pending.value = ''
@@ -210,7 +272,7 @@ function move(index: number, step: number) {
           <button class="primary" :disabled="disabled" @click="fileInput?.click()">
             <Plus />{{ clips.length ? '追加视频' : '添加视频' }}
           </button>
-          <button class="secondary" :disabled="disabled" @click="folderInput?.click()">
+          <button class="secondary" :disabled="disabled" @click="pickFolder">
             <FolderOpen />选择文件夹
           </button>
         </div>
@@ -266,10 +328,15 @@ function move(index: number, step: number) {
               </button>
               <span>{{ index + 1 }}</span>
               <div class="clip-name">
-                <img v-if="c.thumbnail" :src="'/api/files/' + c.id + '/thumb'" alt="" /><Film v-else /><span
-                  :title="c.name"
-                  >{{ c.name }}</span
-                >
+                <img
+                  v-if="c.thumbnail"
+                  :src="'/api/files/' + c.id + '/thumb'"
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  fetchpriority="low"
+                  @error="c.thumbnail = false"
+                /><Film v-else /><span :title="c.name">{{ c.name }}</span>
               </div>
               <span>{{ c.format }}</span><span>{{ c.width }}×{{ c.height }}</span
               ><span>{{ clock(c.duration) }}</span

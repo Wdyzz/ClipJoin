@@ -35,6 +35,18 @@ try {
   const shot = (name) => page.screenshot({ path: path.join(dir, name + '.png'), fullPage: true })
   await page.locator('.capacity').filter({ hasText: '磁盘可用' }).waitFor()
   await shot('empty')
+  // Hold the first file back so later requests can finish out of order.
+  let active = 0,
+    peak = 0
+  const uploads = /\/api\/files\?name=/
+  await page.route(uploads, async (route) => {
+    peak = Math.max(peak, ++active)
+    if (route.request().url().endsWith('name=1.mp4')) await page.waitForTimeout(300)
+    await route.continue()
+  })
+  page.on('requestfinished', request => {
+    if (uploads.test(request.url())) active--
+  })
   await page.locator('input[webkitdirectory]').setInputFiles(path.join(dir, 'folder'))
   await page
     .locator('.clip')
@@ -45,6 +57,11 @@ try {
       throw err
     })
   await page.waitForSelector('.start:enabled')
+  assert.equal(peak, 3)
+  await page.waitForFunction(
+    () =>
+      [...document.querySelectorAll('.clip-name img')].filter((img) => img.naturalWidth > 0).length === 3,
+  )
   await page.locator('.space-info').filter({ hasText: '还可上传' }).waitFor()
   const names = () => page.locator('.clip-name span').allTextContents()
   assert.deepEqual(await names(), ['1.mp4', '2.mp4', '10.mp4'])
@@ -105,6 +122,12 @@ try {
   await page.locator('.drop').dispatchEvent('drop', { dataTransfer })
   await page.locator('.clip').nth(1).waitFor()
   assert.deepEqual(await names(), ['2.mp4', '10.mp4'])
+  await page.locator('.grip').nth(1).press('ArrowUp')
+  await page.locator('input[webkitdirectory]').setInputFiles(path.join(dir, 'folder'))
+  await page.locator('.clip').nth(4).waitFor()
+  await page.waitForSelector('.start:enabled')
+  assert.deepEqual(await names(), ['10.mp4', '2.mp4', '1.mp4', '2.mp4', '10.mp4'])
+  await page.unroute(uploads)
   if (
     await page
       .locator('.chip')

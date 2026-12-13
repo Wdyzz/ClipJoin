@@ -40,6 +40,17 @@ test('NVDEC and matching stereo AAC respect stream metadata and filters', () => 
   const evaluate = (other, opts = {}) => plan([first, other], opts, devices)
   assert.equal(evaluate(next).cuda, true)
   assert.equal(evaluate(next).nvPreset, 'p6')
+  assert.equal(evaluate(next, { nvPreset: 'p2' }).nvPreset, 'p2')
+  assert.equal(evaluate(next, { hardware: 'cpu' }).cuda, false)
+  assert.equal(evaluate(next, { hardware: 'gpu' }).cuda, true)
+  assert.throws(() => evaluate(next, { hardware: 'bad' }))
+  const vfr = {
+    ...next,
+    v: { ...v, avg_frame_rate: '30000/1001' },
+    info: { ...next.info, fps: 30000 / 1001 },
+  }
+  assert.equal(evaluate(vfr).cuda, false)
+  assert.equal(evaluate(vfr, { hardware: 'gpu' }).cuda, true)
   assert.equal(evaluate(next).copyAudio, true)
   assert.equal(evaluate({ ...next, a: { ...a, extradata_hash: 'different' } }).copyAudio, false)
   assert.equal(evaluate({ ...next, a: { ...a, duration: '1.5' } }).copyAudio, false)
@@ -59,6 +70,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
       PORT: port,
       HOST: '127.0.0.1',
       DATA_DIR: dir,
+      CACHE_DIR: path.join(dir, 'cache'),
       MAX_JOBS: '1',
       FILE_MB: '8',
       STORAGE_MB: '60',
@@ -101,10 +113,12 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     })
     cookie ||= response.headers.get('set-cookie')?.split(';')[0]
     if (response.status !== code) assert.fail(route + ' ' + response.status + ' ' + (await response.text()))
-    if (route.endsWith('/download')) return Buffer.from(await response.arrayBuffer())
+    if (code === 200 && (route.endsWith('/download') || route.endsWith('/thumb')))
+      return Buffer.from(await response.arrayBuffer())
     return code === 204 ? null : response.json()
   }
   const { devices, limits } = await call('config')
+  assert.equal(limits.parallelUploads, 4)
   assert.equal(limits.file, 8 * 1024 ** 2)
   assert.equal(limits.total, 20 * 1024 ** 2)
   assert.equal(limits.remaining, limits.total)
@@ -154,6 +168,19 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     ids.push((await call('files?name=' + i + '.mp4', await readFile(file), 201)).id)
   }
   assert.equal((await call('files/' + ids[3])).width, 360)
+  const days = await readdir(path.join(dir, 'cache'))
+  assert.equal(days.length, 1)
+  assert.match(days[0], /^\d{4}-\d{2}-\d{2}$/)
+  const cacheDir = path.join(dir, 'cache', days[0])
+  assert.ok(!(await readdir(cacheDir)).some((name) => name.endsWith('.jpg')))
+  const thumb = 'files/' + ids[0] + '/thumb'
+  const [first, second] = await Promise.all([call(thumb), call(thumb)])
+  assert.equal(first.readUInt16BE(), 0xffd8)
+  assert.deepEqual(first, second)
+  assert.deepEqual(
+    (await readdir(cacheDir)).filter((name) => name.endsWith('.jpg')),
+    [port + '-' + ids[0] + '.jpg'],
+  )
   assert.equal((await call('session')).clips.length, 4)
   const uploaded = (await call('config')).limits
   assert.equal(uploaded.slots, limits.count - 4)
@@ -162,6 +189,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   const owner = cookie
   cookie = undefined
   await call('files/' + ids[0], undefined, 404)
+  await call(thumb, undefined, 404)
   cookie = owner
   await call('files?name=..%2Ffile.mp4', Buffer.from('a'), 400)
   await call('files?name=bad.mp4', Buffer.from('not media'), 422)
@@ -294,6 +322,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     false,
   )
   for (const id of ids) await call('files/' + id, undefined, 204, 'DELETE')
+  assert.ok(!(await readdir(cacheDir)).includes(port + '-' + ids[0] + '.jpg'))
 })
 
 test('encoder failure, CPU recovery and failure log', async (t) => {
