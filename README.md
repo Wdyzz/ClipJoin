@@ -1,14 +1,45 @@
-# ClipJoin 多视频合并 v1.2.0
+# ClipJoin 视频合并与智能剪辑 v1.3.0
 
-用 Vue 3、TypeScript、Vite 和 Element Plus 管理素材与输出设置。Node.js + Express 负责上传、任务和下载，调用本机 FFprobe 与 FFmpeg。浏览器不会把视频发往第三方。部署在远程服务器时，文件会上传到那台机器。
+ClipJoin 是一个在本机运行的视频批量处理工具：把多段视频无损拼成一条，并自动剪掉重复的片头片尾、广告和多余片段。前端 Vue 3 + TypeScript，后端 Node.js + Express，视频处理调用本机 FFprobe / FFmpeg。浏览器不会把视频发往第三方；在本机窗口导入的素材不会被复制。部署在远程服务器时，文件会上传到那台机器。
 
-[界面截图](docs/home.png) · [完成页](docs/merged.png) · [手机布局](docs/mobile.png) · [FFmpeg 命令与处理细节](docs/ffmpeg.md)
+[功能一览](#能做什么) · [界面截图](docs/home.png) · [智能去片头片尾](#智能去片头片尾) · [完成页](docs/merged.png) · [手机布局](docs/mobile.png) · [FFmpeg 命令与处理细节](docs/ffmpeg.md)
+
+## 能做什么
+
+| 能力 | 说明 |
+| --- | --- |
+| 多视频合并 | 同一批最多 32 个素材，按文件名自然排序或手动拖拽排序，输出 MP4 / MKV / MOV / WebM，自动分辨率或 1080p / 2K / 4K |
+| 智能去片头片尾 | 自动识别同一批剧集重复的片头、片尾，给出带置信度的建议区间，确认后写入剪辑区间 |
+| 时间轴剪辑 | 波形、区间手柄、关键帧吸附、逐帧步进、I / O / S 快捷键、分割删除、撤销重做 |
+| 批量与队列 | 智能分组、批量计划、队列并发控制、任务中心，支持多任务排队与章节标记 |
+| 无损优先 | 参数兼容时直接复制音视频流；只有音轨不同时视频原画直出、音频转码 |
+| 硬件加速 | NVENC / QSV / AMF / VideoToolbox 自动检测，NVENC 支持最多两路并行编码 |
+| 本机极速导入 | Windows 系统选择器直接引用原片，不复制整段视频；重命名只改显示名 |
+| 实时硬件监控 | 顶栏实时查看 CPU / GPU / 磁盘占用，空闲时自动停止采样 |
+| 本地与隐私 | 默认只监听 127.0.0.1，素材、缓存与会话隔离，可一键清理缓存与分享链接 |
+
+## 特色功能
+
+### 智能去片头片尾
+
+![智能去片头片尾](docs/smart-cut.png)
+
+电视剧、动漫、网课、连续录像等素材，每集往往有相同的片头片尾。导入后点「智能去片头片尾」，软件会：
+
+- **音频主导 + 画面校验**：先用 10 Hz 音频包络找共同片段，再用 2 fps 画面哈希逐秒确认。只有声音和画面同时相似才算重复，相似配乐不会把正片算进片头。
+- **多集共识**：至少 2 集同时一致才成立；默认保留第一集片头、最后一集片尾，可取消。冷开场、前情回顾等活动区间用滞后对齐和逐秒确认避免误吞正片。
+- **只建议、不自动删**：结果按「片头 / 正片 / 片尾」展示，低置信度默认不勾选；应用后仍会打开剪辑窗口确认，区间只收窄不扩宽。
+- **对比查看**：左侧原片用红色标出建议去除的区段，右侧播放去除后的效果，可点击进度条跳转、自动跳过红色区段。
+- **手动微调**：自动识别只切「与其他集完全一致」的部分；片头后半段若有集数标题等差异，可点 `−` / `+` 按 0.5 秒调整去除范围，对比面板同步更新。
+- **速度快**：只解码首尾（默认 3 分钟，可选 1 / 2 / 3 分钟或自定义），先音轨粗定位、画面只校验候选区间；支持 GPU 解码、按 CPU 核数自适应并发、确认过的剧集复用片头模板、导入后空闲预分析（可在「输出设置」关闭）。
+
+算法、阈值和缓存格式见 [docs/smart-cut.md](docs/smart-cut.md)。
 
 ## Windows 快速启动
 
 安装 Node.js 22.12 或更高版本，将 `ffmpeg.exe` 和 `ffprobe.exe` 放入项目根目录下的 `tools` 文件夹，或将两者加入 PATH。双击 `start.cmd`，首次运行会安装依赖并构建前端，硬件检测完成后会在默认浏览器中打开 [http://127.0.0.1:3000](http://127.0.0.1:3000)。请保持服务窗口运行，按 Ctrl+C 可以停止服务。若服务已在运行，双击会直接打开网页，新窗口会自动关闭。
 
-如果升级时旧服务仍在运行，默认 Windows 启动器会在 3000 至 3004 端口中查找 v1.2.0，找不到就优先使用第一个空闲端口。旧窗口仍保留原有任务和下载。各端口的素材、任务和会话互相独立。电脑重启后默认使用 3000。已有旧版构建产物时，升级源码后先执行 `npm.cmd run build`。
+如果升级时旧服务仍在运行，默认 Windows 启动器会在 3000 至 3004 端口中查找已运行的 ClipJoin，找不到就优先使用第一个空闲端口。旧窗口仍保留原有任务和下载。各端口的素材、任务和会话互相独立。电脑重启后默认使用 3000。已有旧版构建产物时，升级源码后先执行 `npm.cmd run build`。
 
 也可以从项目根目录在 PowerShell 中运行以下命令。
 
@@ -16,7 +47,7 @@
 .\start.cmd
 ```
 
-## v1.2 预览与剪辑
+## 预览与剪辑
 
 1. 添加素材后点「预览与剪辑」或列表缩略图。下方按素材分组，拖动文件名栏调整整组顺序，点击片段切换。播放会依次跳过被剪去的内容。点击「预览接缝」从当前段末尾前约 2 秒开始试听。切换文件时可能有缓冲。
 2. 在素材时间轴上点击定位，拖动两端手柄或输入秒数、时分秒（如 `00:01:12.350`）调整保留范围。点「吸附关键帧」尝试定位到附近的关键帧，再设置端点。空格播放或暂停，左右键按标称帧率步进，I、O 设置起点和终点，S 分割。
@@ -75,13 +106,17 @@ ClipJoin/
 │   ├── ClipList.vue        文件夹、多选、拖放、进度、缩略图、排序与移除
 │   ├── TimelineEditor.vue  时间轴、波形、区间编辑、顺序和撤销重做
 │   ├── MediaPreview.vue    原片播放、兼容预览、连续播放
+│   ├── SmartCut.vue        智能去片头片尾：建议列表、手动微调、原片/成片对比面板
+│   ├── BatchEditor.vue     智能分组与批量合并：分组预览、组名、顺序和输出设置
+│   ├── TaskCenter.vue      任务中心：队列状态、日志、重试、删除与下载
+│   ├── HardwareMonitor.vue 顶栏 CPU / GPU / 磁盘实时监控，隐藏时停止采样
 │   ├── timeline.ts         时间解析和剪辑区间
 │   ├── CacheManager.vue    缓存分类与清理确认
 │   ├── Artwork.vue         上传插画
 │   ├── api.ts              XHR 上传、Fetch 客户端、类型、时长和大小格式化
 │   └── style.css           桌面与移动端布局
 ├── server/
-│   ├── index.mjs           路由、会话、配额、下载和过期清理
+│   ├── index.mjs           路由、会话、配额、下载、预分析与过期清理
 │   ├── desktop.mjs         本机文件选择、只读引用和成品另存
 │   ├── cache.mjs           按会话统计和清理闲置缓存
 │   ├── preview.mjs         分段读取、兼容预览流、波形和关键帧
@@ -92,13 +127,24 @@ ClipJoin/
 │   ├── plan.mjs            格式兼容表、流参数对比、画布和加速方案
 │   ├── parallel.mjs        双路编码、关键帧切分、复用原画和拼接点验证
 │   ├── streams.mjs         拼接清单、AVC 直接复制和独立音频处理
-│   └── jobs.mjs            拼接清单、滤镜图、回退、进度、结果校验和清理
+│   ├── jobs.mjs            拼接清单、滤镜图、回退、进度、结果校验和清理
+│   ├── queue.mjs           批量任务排队、并发控制和空间预留
+│   ├── groups.mjs          智能分组：按目录、模板、时长或集数拆分素材
+│   ├── chapters.mjs        按素材生成章节标记，写入支持的容器
+│   ├── monitor.mjs         CPU / GPU / 磁盘采样，空闲自动停止
+│   ├── features.mjs        10 Hz 音频包络与 2 fps 画面哈希，带磁盘缓存和硬件解码
+│   ├── intro-outro.mjs     多集共识、双门限判定和 0.1 秒边界细化
+│   ├── analyze.mjs         分析任务池、两阶段解码、片头模板复用和结果缓存
+│   └── upgrade-delete.mjs  本机滚动升级时清理旧端口进程
 ├── tests/
 │   ├── merge.test.mjs      真实 FFmpeg 与 HTTP 集成测试
 │   ├── desktop.test.mjs    只读导入、文件变化检测、同名保护和清理验证
 │   ├── streams.test.mjs    视频包哈希、片段顺序、并行取消和局部转码
+│   ├── analyze.test.mjs    包络与哈希缓存、静音素材和片头片尾判定
+│   ├── groups.test.mjs     智能分组规则
+│   ├── capacity.test.mjs   动态额度和空间预留
 │   └── browser.mjs         Playwright 浏览器验收
-├── docs/                   操作截图和命令示例
+├── docs/                   操作截图、命令示例和智能去片头片尾设计说明
 ├── tools/                  可选本地二进制
 ├── cache/                  自动创建的缓存根目录（按 年-月-日 存上传，.runtime-端口 存任务与成品）
 ├── dist/                   npm run build 产物
@@ -121,7 +167,8 @@ ClipJoin/
 
 | 方法与路径 | 作用 |
 | --- | --- |
-| GET /api/config | 实时重算限额。limits 中 free、reserve、file、total、used、remaining 分别为工作盘可用空间、系统预留、下一单文件上限、会话总上限、会话已用和可追加字节数。slots 为剩余文件名额 |
+| GET /api/config | 实时重算限额。limits 中 free、reserve、file、total、used、remaining 分别为工作盘可用空间、系统预留、下一单文件上限、会话总上限、会话已用和可追加字节数。slots 为剩余文件名额，segments 为片段上限，jobs 与 queue 为并发和排队上限 |
+| GET /api/monitor | 返回 CPU 占用与型号、GPU 占用/显存/温度/编码器占用、工作盘读写速率。页面隐藏或空闲后自动停止采样 |
 | GET /api/session | 当前会话中的素材和最近任务 |
 | POST /api/files?name=1.mp4 | 单个二进制请求体，application/octet-stream，需 Content-Length。流式写盘并探测，201 返回 id、name、format、size、width、height、duration、fps、codec、audio 等 |
 | POST /api/local/import | 仅限 Windows 本机同源请求。kind 取 files 或 folder，从系统对话框取得所选视频，不接受请求中传入的路径 |
@@ -136,14 +183,28 @@ ClipJoin/
 | GET /api/files/:id/thumb | 首次请求时生成 JPEG 缩略图，最多同时生成两张，同一视频复用结果。无法生成时返回 204 |
 | DELETE /api/files/:id | 移除未被任务占用的列表项及缓存。本机原文件保留，成功返回 204 |
 | POST /api/plan | 预判拼接方式、分辨率、编码器、加速器、不兼容原因及警告 |
+| POST /api/groups | ids 为素材 ID 数组。mode 取 smart、folder 或 fixed，分别按文件名序列、所在目录、每组固定数量（size）分组；返回分组结果和被跳过的单项 |
+| POST /api/analyze | 提交智能去片头片尾分析，202 返回任务 id。ids 至少 2 个；options 可设 intro、outro、keepFirstIntro、keepLastOutro、minLength、threshold 和 edge（只解码首尾秒数，20–300） |
+| GET /api/analyze/:id | 返回 status、stage、percent、done、total 或 error，前端轮询直到终态 |
+| GET /api/analyze/:id/result | 返回每集的片头/片尾建议（start、end、confidence、note）和整批进度 |
+| POST /api/analyze/:id/cancel | 取消正在进行的分析 |
+| POST /api/analyze/:id/apply | 把确认过的结果保存为片头模板，下次同类剧集可直接复用长度 |
+| GET /api/prefs | 读取本机偏好。warm 表示导入后空闲时是否预分析 |
+| POST /api/prefs | 修改 warm。关闭后会清空预热队列 |
+| POST /api/batches/plan | 批量预判：body 含 items 数组，逐组返回 plan、组名和章节信息，不创建任务 |
+| POST /api/batches | 一次创建整批任务，202 返回任务数组。参数与单任务相同，额外支持 groups 分组 |
+| GET /api/jobs | 当前会话的全部任务，最新在前 |
 | POST /api/jobs | 复核方案并异步执行，202 返回任务 id 和初始状态 |
 | GET /api/jobs/:id | 返回 status、stage、percent、elapsed、acceleration、plan、result 或 error |
 | POST /api/jobs/:id/cancel | 中止正在执行的任务，之后继续轮询直到终态 |
+| POST /api/jobs/:id/retry | 重新排队已取消或失败的批量任务，生成新的任务记录 |
 | GET /api/jobs/:id/log | 命令及错误日志，保留最近 65536 个字符 |
 | GET /api/jobs/:id/download | 仅所属会话可下载已完成的结果 |
+| POST /api/jobs/:id/share | 为已完成任务生成 2 小时有效的扫码分享 token，同时返回局域网地址 |
+| GET /api/lan-ip | 返回本机可被手机访问的局域网 IPv4 地址 |
 | DELETE /api/jobs/:id | 仅所属会话可删除已完成的成品和任务记录，保留上传素材与本机下载。正在下载时返回 409，成功返回 204 |
 
-预判和创建任务使用相同参数。示例 ID 需要替换成上传返回值。可选字段 `ranges` 按素材 ID 指定有序、互不重叠的保留区间，例如 `{"ID":[{"start":0,"end":5},{"start":8,"end":12}]}`。以原片秒数为单位，包含起点，不含终点。未列出的素材完整保留。每段通常至少 0.1 秒，且至少一帧。片段总数默认最多 32 个。
+预判和创建任务使用相同参数。示例 ID 需要替换成上传返回值。可选字段 `ranges` 按素材 ID 指定有序、互不重叠的保留区间，例如 `{"ID":[{"start":0,"end":5},{"start":8,"end":12}]}`。以原片秒数为单位，包含起点，不含终点。未列出的素材完整保留。每段通常至少 0.1 秒，且至少一帧。片段总数默认最多 128 个（`MAX_SEGMENTS`），素材数仍最多 32 个（`MAX_FILES`）。
 
 ```json
 {
@@ -176,7 +237,10 @@ ClipJoin/
 | CACHE_DIR | 项目下 cache | 所有生成文件的根目录：上传原件与缩略图按 年-月-日 分文件夹，运行目录默认也在其内 |
 | FILE_MB / TOTAL_MB | 自动计算 | 显式设置时也限制本机导入。自动上传额度只限制需要写入的上传副本，单位 MiB |
 | MAX_FILES | 32 | 单会话最多素材数 |
+| MAX_SEGMENTS | 128 | 单个任务最多保留片段数。多集去片头片尾后会超过素材数 |
 | MAX_JOBS | 2 | 同时运行的任务数，超出返回 429 |
+| MAX_QUEUE | 32 | 队列中最多等待的任务数 |
+| ANALYZE_JOBS | 1 | 同时运行的片头片尾分析任务数 |
 | STORAGE_MB | 按磁盘计算 | 可选的所有会话素材及结果的软上限，单位 MiB |
 | TTL_HOURS | 2 | 文件和结果的闲置保留小时数 |
 | FFMPEG_PATH / FFPROBE_PATH | tools 或 PATH | 优先使用指定的程序绝对路径 |

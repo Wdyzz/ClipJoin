@@ -5,6 +5,7 @@ import { encoders, deviceArgs, scaleFilter, inputFlags, run, probe, ffmpeg } fro
 
 import { audioFilter, concatInput, direct, writeList } from './streams.mjs'
 import { parallelEncode } from './parallel.mjs'
+import { withChapters, writeChapters } from './chapters.mjs'
 import { saveResult, validateSource } from './desktop.mjs'
 const cores = availableParallelism()
 
@@ -126,9 +127,7 @@ export async function execute(job, files, dir) {
         '-progress',
         'pipe:1',
         '-nostats',
-        ...operation,
-        '-map_chapters',
-        '-1',
+        ...withChapters(operation, state.chapters),
         output,
       ],
       { ...opts, progress, timeout: 24 * 3600000 },
@@ -138,6 +137,7 @@ export async function execute(job, files, dir) {
   try {
     await mkdir(cwd)
     await Promise.all(files.map(validateSource))
+    if (state.chapters?.length) await writeChapters(cwd, state.chapters)
 
     if (p.copy || p.copyVideo || p.copyAudio)
       await writeList(cwd, 'list.txt', files, p.copyVideo || p.copyAudio)
@@ -189,7 +189,17 @@ export async function execute(job, files, dir) {
     // Verification and finalization.
     // ---------------------------------------------------------------
     state.stage = '校验输出文件'
-    const { info, v } = await probe(output, opts)
+    const { info, v, chapters } = await probe(output, { ...opts, chapters: !!state.chapters?.length })
+    if (
+      state.chapters?.length &&
+      (chapters?.length !== state.chapters.length ||
+        state.chapters.some(
+          (c, i) =>
+            chapters[i].tags?.title !== c.title ||
+            Math.abs(Number(chapters[i].start_time) * 1000 - c.start) > 2,
+        ))
+    )
+      throw new Error('输出章节校验失败')
     if (
       (p.copy || p.copyVideo) &&
       v.nb_frames &&

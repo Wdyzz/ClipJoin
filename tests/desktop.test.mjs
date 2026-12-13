@@ -137,6 +137,7 @@ test(
       const { clips } = await api('local/import', { kind: 'folder' })
       assert.equal(clips.length, 2)
       assert.ok(clips.every((c) => c.local))
+      assert.deepEqual(clips.map(c=>c.folder).sort(),[path.basename(input),path.basename(input)+'/nested'])
       const { limits } = await api('config')
       assert.equal(limits.used, 0)
       assert.equal(limits.slots, limits.count - 2)

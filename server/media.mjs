@@ -82,6 +82,7 @@ export async function probe(file, opts) {
         'error',
         ...inputFlags,
         '-show_streams',
+        ...(opts?.chapters ? ['-show_chapters'] : []),
         '-show_format',
         '-show_data_hash',
         'sha256',
@@ -130,6 +131,7 @@ export async function probe(file, opts) {
   const sar = ratio(v.sample_aspect_ratio) || 1
   return {
     v,
+    chapters: data.chapters,
     a: defaultAudio,
     audios,
     rotation,

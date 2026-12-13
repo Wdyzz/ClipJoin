@@ -208,12 +208,14 @@ h2 .lucide {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
 }
 .workspace {
   display: flex;
   flex-direction: column;
   flex: 1;
   padding: 24px;
+  min-height: 0;
 }
 .drop {
   display: flex;
@@ -367,6 +369,20 @@ h2 .lucide {
   overflow: auto;
   max-height: 460px;
   font-size: 12px;
+}
+/* 桌面端两栏等高：列表占满卡片剩余空间，内部滚动。 */
+@media (min-width: 901px) {
+  .library {
+    /* 高度完全跟随右侧设置面板，自身内容不参与行高计算 */
+    display: grid;
+    grid-template-rows: 69px minmax(0, 1fr) auto;
+    contain: size;
+  }
+  .clip-table {
+    flex: 1;
+    min-height: 0;
+    max-height: none;
+  }
 }
 .row {
   display: grid;
@@ -640,6 +656,29 @@ pre {
   margin: 16px 0 8px;
   gap: 8px;
   color: var(--accent);
+}
+/* 帮助内容较长：限制弹层高度，让正文内部滚动而不是顶出屏幕。 */
+.guide-dialog.el-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: 85vh;
+  margin-top: 7.5vh !important;
+  margin-bottom: 7.5vh;
+  border-radius: 16px;
+}
+.guide-dialog .el-dialog__header,
+.guide-dialog .el-dialog__footer {
+  flex: none;
+}
+.guide-dialog .el-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 8px;
+  scrollbar-width: none;
+}
+.guide-dialog .el-dialog__body::-webkit-scrollbar {
+  display: none;
 }
 @media (min-width: 901px) and (max-height: 830px) {
   .top .wrap {
@@ -1020,6 +1059,55 @@ pre {
   flex-wrap: wrap;
   color: #6d7894;
 }
+.chapter-option,
+.chapter-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.chapter-link {
+  margin-top: 12px;
+  color: var(--accent);
+}
+.chapter-option small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.chapter-option svg {
+  color: var(--accent);
+}
+.chapter-option input {
+  width: 17px;
+  height: 17px;
+  margin: 0 0 0 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.batch-dialog.el-dialog,
+.task-dialog.el-dialog {
+  border-radius: 16px;
+  padding: 22px 24px;
+}
+@media (max-width: 640px) {
+  .batch-dialog.el-dialog,
+  .task-dialog.el-dialog {
+    padding: 16px;
+  }
+  .top .links {
+    gap: 8px;
+  }
+}
+@media (max-width: 420px) {
+  .top .links button svg {
+    display: none;
+  }
+  .top .brand {
+    gap: 4px;
+    font-size: 18px;
+  }
+}
 .edit-launch button {
   height: 34px;
   font-size: 13px;
@@ -1037,4 +1125,25 @@ pre {
 .clip .trimmed {
   color: var(--accent);
   font-size: 11px;
+}
+.settings .warm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 40px;
+  padding-top: 2px;
+  color: #55627a;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.settings .warm input {
+  width: 17px;
+  height: 17px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.settings .warm span {
+  font-size: 12px;
+  color: #7b8699;
 }

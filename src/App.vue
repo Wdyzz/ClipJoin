@@ -29,6 +29,7 @@ import {
   ArrowRight,
   MonitorPlay,
   Scissors,
+  ListVideo,
   GripVertical,
   CircleDashed,
   QrCode,
@@ -38,11 +39,25 @@ import {
   FolderOpen,
 } from 'lucide-vue-next'
 import ClipList from './ClipList.vue'
-import { compact, edited, type Ranges } from './timeline'
+import HardwareMonitor from './HardwareMonitor.vue'
+import { applyCuts, compact, edited, type Ranges } from './timeline'
 import TimelineEditor from './TimelineEditor.vue'
+import SmartCut from './SmartCut.vue'
+import BatchEditor from './BatchEditor.vue'
+import TaskCenter from './TaskCenter.vue'
 import CacheManager from './CacheManager.vue'
 import QRCode from 'qrcode'
-import { api, bytes, clock, collator, type Config, type Plan, type Clip, type Job } from './api'
+import {
+  api,
+  bytes,
+  clock,
+  collator,
+  type Clip,
+  type Config,
+  type Job,
+  type Plan,
+  type SmartCutSuggestion,
+} from './api'
 
 const PREFS_KEY = 'clipjoin.prefs'
 const loadedPrefs = (() => {
@@ -54,6 +69,14 @@ const loadedPrefs = (() => {
 })()
 const config = ref<Config>()
 const clips = ref<Clip[]>([])
+const batching = ref(false)
+const chapters = ref(false)
+const center = ref<InstanceType<typeof TaskCenter>>()
+function submitted(batch: Job[]) {
+  batching.value = false
+  ElMessage.success('已提交 ' + batch.length + ' 个任务')
+  center.value?.show()
+}
 const ranges = ref<Ranges>({})
 const editorId = ref('')
 function applyTimeline(order: Clip[], value: Ranges) {
@@ -61,11 +84,35 @@ function applyTimeline(order: Clip[], value: Ranges) {
   ranges.value = compact(order, value)
   editorId.value = ''
 }
+const smartcut = ref(false)
+// Turn confirmed suggestions into the same Ranges model the editor uses.
+function applySmartCut(list: SmartCutSuggestion[]) {
+  const grouped = new Map<string, { start: number; end: number }[]>()
+  for (const item of list) {
+    const cuts = grouped.get(item.clipId) || []
+    cuts.push({ start: item.start, end: item.end })
+    grouped.set(item.clipId, cuts)
+  }
+  const next: Ranges = { ...ranges.value }
+  let target = ''
+  for (const [id, cuts] of grouped) {
+    const clip = clips.value.find((c) => c.id === id)
+    if (!clip) continue
+    const kept = applyCuts(clip, ranges.value, cuts)
+    if (!kept) continue
+    next[id] = kept
+    target ||= id
+  }
+  ranges.value = compact(clips.value, next)
+  smartcut.value = false
+  // Open the editor so every suggested border can still be reviewed.
+  if (target && config.value?.timeline) editorId.value = target
+}
 const busy = ref(false)
 const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p6')
 const hardware = ref<'auto' | 'gpu' | 'cpu'>(loadedPrefs.hardware || 'auto')
 const legacyLocal = computed(
-  () => config.value && !config.value.timeline && location.hostname === '127.0.0.1',
+  () => config.value && !config.value.batches && location.hostname === '127.0.0.1',
 )
 const outputDir = computed(() => config.value?.outputDir || 'cache/.runtime-' + (location.port || 3000))
 const help = ref(false),
@@ -104,6 +151,7 @@ async function chooseOutput() {
   }
 }
 async function cleaned(removed: string[]) {
+  void center.value?.refresh()
   clips.value = clips.value.filter((c) => !removed.includes(c.id))
   if (job.value && removed.includes(job.value.id)) {
     job.value = undefined
@@ -114,6 +162,12 @@ async function cleaned(removed: string[]) {
   if (config.value && setup) config.value.limits = setup.limits
 }
 const audioIndexes = ref<Record<string, number>>({})
+// 后端偏好：导入后空闲时是否预分析特征。
+const warm = ref(true)
+async function setWarm(value: boolean) {
+  warm.value = value
+  await api('prefs', { warm: value }).catch(() => {})
+}
 function selectedTracks(tracks: Record<string, number>) {
   const valid: Record<string, number> = {}
   for (const clip of clips.value) {
@@ -174,6 +228,7 @@ const eta = computed(() => {
   return j?.percent && j.elapsed ? clock(Math.ceil((j.elapsed * (100 - j.percent)) / j.percent)) : '计算中'
 })
 function reset() {
+  chapters.value = false
   destination.value = undefined
   nvPreset.value = 'p6'
   hardware.value = 'auto'
@@ -247,6 +302,11 @@ async function connect() {
     const preset = session.job?.plan.nvPreset
     if (preset === 'p2' || preset === 'p4' || preset === 'p6') nvPreset.value = preset
     config.value = setup
+    void api<{ warm: boolean }>('prefs')
+      .then((value) => {
+        warm.value = value.warm !== false
+      })
+      .catch(() => {})
     if (running.value) void poll()
   } catch {
     setTimeout(connect, 3500)
@@ -262,12 +322,16 @@ watch([ids, ranges, audioIndexes], () => {
 onMounted(connect)
 async function poll() {
   if (!job.value || !running.value) return
+  const id=job.value.id
   try {
     const prevStatus = job.value.status
-    job.value = await api<Job>('jobs/' + job.value.id)
+    const state=await api<Job>('jobs/' + id)
+    if(job.value?.id!==id)return
+    job.value=state
     interrupted.value = false
     if (prevStatus === 'running' && job.value.status === 'done') void cleanUpUsed()
   } catch (e) {
+    if(job.value?.id!==id)return
     if ((e as Error).message.includes('过期')) {
       job.value.status = 'failed'
       job.value.stage = '任务已过期'
@@ -283,11 +347,13 @@ async function start() {
   try {
     job.value = await api<Job>('jobs', {
       ...options.value,
+      chapters: config.value?.batches && chapters.value,
       name: name.value.trim() || fallback.value,
       outputToken: destination.value?.token,
       allowEncode: !preview.value?.copy,
     })
     ;(job.value as unknown as { usedIds: string[] }).usedIds = usedIds
+    void center.value?.refresh()
     interrupted.value = false
     await nextTick()
     document.querySelector('.job')?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -335,9 +401,9 @@ async function cancel() {
     ElMessage.error((e as Error).message)
   }
 }
-async function showLog() {
+async function showLog(id = job.value?.id) {
   try {
-    log.value = (await api<{ log: string }>('jobs/' + job.value?.id + '/log')).log
+    log.value = (await api<{ log: string }>('jobs/' + id + '/log')).log
     logs.value = true
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -379,6 +445,7 @@ async function deleteResult() {
       throw new Error('当前服务版本不支持删除，请先保存下载，再重启服务')
     }
     if (job.value?.id === target.id) job.value = undefined
+    void center.value?.refresh()
     log.value = ''
     ElMessage.success('已删除合并视频')
   } catch (e) {
@@ -438,6 +505,14 @@ async function copyShareUrl() {
         <span class="online" :class="{ waiting: !config }">{{
           config ? '服务已连接' : '正在连接服务'
         }}</span><i></i>
+        <HardwareMonitor />
+        <TaskCenter
+          v-if="config?.batches"
+          ref="center"
+          :hours="config.limits.hours"
+          @removed="(id) => cleaned([id])"
+          @log="showLog"
+        />
         <CacheManager v-if="config?.version" :disabled="locked || busy" @cleaned="cleaned" />
         <button @click="help = true"><CircleHelp />使用帮助</button>
       </div>
@@ -456,7 +531,7 @@ async function copyShareUrl() {
       >
     </div>
     <p v-if="legacyLocal" class="note legacy">
-      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持预览与剪辑的 v1.2。
+      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持智能分组和自动章节的 v1.3。
     </p>
     <div class="layout">
       <ClipList
@@ -466,6 +541,8 @@ async function copyShareUrl() {
         :config="config"
         :ranges="ranges"
         @edit="editorId = $event"
+        @batch="batching = true"
+        @smartcut="smartcut = true"
         :locked="locked"
         @limits="config && (config.limits = $event)"
       />
@@ -575,6 +652,17 @@ async function copyShareUrl() {
               <el-option value="CPU" label="仅使用 CPU" />
             </el-select>
           </div>
+          <div class="field">
+            <label>后台预分析</label>
+            <label class="warm">
+              <input
+                type="checkbox"
+                :checked="warm"
+                @change="setWarm(($event.target as HTMLInputElement).checked)"
+              />
+              <span>导入后空闲时预提取特征，关闭可减少占用</span>
+            </label>
+          </div>
           <div
             v-if="
               preview &&
@@ -628,6 +716,11 @@ async function copyShareUrl() {
               </button>
             </div>
           </div>
+          <label v-if="config?.batches" class="chapter-option">
+            <ListVideo />自动章节
+            <small>按素材名写入成片</small>
+            <input v-model="chapters" type="checkbox" :disabled="locked" />
+          </label>
           <div class="note" :class="{ warn: planError || preview?.blocked || (preview && !preview.copy) }">
             <TriangleAlert v-if="planError || preview?.blocked" /><Info v-else />
             <div v-if="planError">{{ planError }}</div>
@@ -693,7 +786,7 @@ async function copyShareUrl() {
             class="spin"
           /><TriangleAlert v-else />{{ job.stage }}
         </h2>
-        <button @click="showLog"><FileText />查看日志</button>
+        <button @click="showLog()"><FileText />查看日志</button>
       </div>
       <el-progress v-if="running" :percentage="job.percent" :stroke-width="8" />
       <div class="stats">
@@ -703,6 +796,9 @@ async function copyShareUrl() {
         <span v-if="interrupted">连接中断，正在重新查询…</span><span v-if="job.error">{{ job.error }}</span>
       </div>
       <div v-if="job.savedPath" class="saved-path"><FolderOpen />已保存到 {{ job.savedPath }}</div>
+      <button v-if="job.result && job.chapters?.length" class="chapter-link" @click="center?.show()">
+        <ListVideo />已写入 {{ job.chapters.length }} 个章节 · 前往任务中心导出
+      </button>
       <div v-if="job.saveError" class="note warn">{{ job.saveError }}</div>
       <div v-if="job.result" class="result">
         <span
@@ -736,17 +832,27 @@ async function copyShareUrl() {
       >
     </footer>
   </main>
+  <BatchEditor
+    v-if="batching && config"
+    :clips="clips"
+    :settings="options"
+    :destination="destination"
+    :concurrency="config.limits.jobs"
+    @created="submitted"
+    @close="batching = false"
+  />
+  <SmartCut v-if="smartcut && config?.smartCut" :clips="clips" @apply="applySmartCut" @close="smartcut = false" />
   <TimelineEditor
     v-if="editorId"
     :initial="editorId"
     :clips="clips"
     :ranges="ranges"
     :audio-indexes="audioIndexes"
-    :limit="config?.limits.count || 32"
+    :limit="config?.limits.segments || 128"
     @apply="applyTimeline"
     @close="editorId = ''"
   />
-  <el-dialog v-model="logs" title="任务日志" width="min(760px,92vw)">
+  <el-dialog v-model="logs" append-to-body title="任务日志" width="min(760px,92vw)">
     <pre>{{ log || '暂无日志' }}</pre>
   </el-dialog>
   <el-dialog v-model="share" title="📱 手机扫码下载" width="min(420px,92vw)">
@@ -768,7 +874,7 @@ async function copyShareUrl() {
       <p class="share-note">分享链接 2 小时内有效 · 文件仅在当前电脑处理，不经过任何服务器</p>
     </div>
   </el-dialog>
-  <el-dialog v-model="help" title="使用帮助" width="min(510px,92vw)">
+  <el-dialog v-model="help" class="guide-dialog" title="使用帮助" width="min(680px,94vw)">
     <div class="guide">
       <h3><MonitorPlay />添加视频</h3>
       <p v-if="config?.desktop">
@@ -785,6 +891,13 @@ async function copyShareUrl() {
       </p>
       <p>
         剪辑不会修改原片。实际剪去内容后，导出时会对所有保留片段进行高质量转码。仅调整视频顺序仍可使用无损合并。
+      </p>
+      <h3><ListVideo />智能分组与自动章节</h3>
+      <p>
+        添加多个视频后点击「智能分组」。选择分组方式，核对每组顺序和成品名，使用素材右侧的下拉框移组。「暂不处理」里的视频不会提交。分组使用当前输出设置和保存位置，成品可从「任务中心」下载。
+      </p>
+      <p>
+        自动章节按每个素材剪辑后的时长计算起点，使用去掉扩展名的素材名。可先在列表重命名。支持章节的播放器可直接跳转，也可在任务中心导出时间表。
       </p>
       <h3><HardDrive />磁盘与上传额度</h3>
       <p v-if="config?.limits.free != null">

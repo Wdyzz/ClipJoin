@@ -3,6 +3,7 @@ import { rm } from 'node:fs/promises'
 import { ffmpeg, ffprobe, inputFlags, probe, run } from './media.mjs'
 import { sameVideo, nativeAvc } from './plan.mjs'
 import { audioOnly, concatInput, writeList } from './streams.mjs'
+import { withChapters } from './chapters.mjs'
 
 const flags = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning']
 const progressFlags = ['-progress', 'pipe:1', '-nostats']
@@ -225,15 +226,18 @@ export async function parallelEncode(originals, state, opts, output, transcode) 
       [
         ...flags,
         ...progressFlags,
-        ...concatInput('parts-list.txt', nativeAvc(parts, p.format)),
-        ...audioInput,
-        '-map',
-        '0:v:0',
-        '-c:v',
-        'copy',
-        ...mapAudio,
-        '-map_chapters',
-        '-1',
+        ...withChapters(
+          [
+            ...concatInput('parts-list.txt', nativeAvc(parts, p.format)),
+            ...audioInput,
+            '-map',
+            '0:v:0',
+            '-c:v',
+            'copy',
+            ...mapAudio,
+          ],
+          state.chapters,
+        ),
         output,
       ],
       {

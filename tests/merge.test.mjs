@@ -210,7 +210,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   await call('jobs', mixed, 409)
   async function finish(job, status = 'done') {
     let observed = false
-    for (let i = 0; i < 600 && job.status === 'running'; i++) {
+    for (let i = 0; i < 600 && ['queued', 'running'].includes(job.status); i++) {
       await pause(100)
       job = await call('jobs/' + job.id)
       if (job.percent > 0 && job.percent < 100) observed = true
@@ -221,11 +221,19 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     return { job, log }
   }
   const ordered = { ids: [ids[2], ids[0], ids[1]] }
-  const { job: copy, log } = await finish(await call('jobs', ordered, 202))
+  const { job: copy, log } = await finish(await call('jobs', { ...ordered, chapters: true }, 202))
   assert.match(log, /"-c" "copy"/)
   const result = path.join(dir, 'result.mp4')
   await writeFile(result, await call('jobs/' + copy.id + '/download'))
   assert.equal((await probe(result)).info.width, 640)
+  assert.deepEqual(
+    (await probe(result, { chapters: true })).chapters.map((c) => [c.tags.title, Number(c.start_time)]),
+    [
+      ['2', 0],
+      ['0', 1],
+      ['1', 2],
+    ],
+  )
   const frames = execFileSync(
     ffmpeg,
     [
@@ -284,7 +292,11 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     [{ start: '0', end: 1 }],
   ])
     await call('plan', { ...ordered, ranges: { [ids[2]]: invalid } }, 400)
-  const edited = await finish(await call('jobs', { ...cuts, allowEncode: true }, 202))
+  const edited = await finish(await call('jobs', { ...cuts, chapters: true, allowEncode: true }, 202))
+  assert.deepEqual(
+    edited.job.chapters.map((c) => c.start),
+    [0, 600],
+  )
   const output = path.join(dir, 'edited.mp4')
   await writeFile(output, await call('jobs/' + edited.job.id + '/download'))
   const media = await probe(output)
@@ -419,7 +431,14 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     const { job: j } = await finish(
       await call(
         'jobs',
-        { ...mixed, format, engine: 'CPU', allowEncode: true, resolution: { width: 480, height: 270 } },
+        {
+          ...mixed,
+          format,
+          chapters: true,
+          engine: 'CPU',
+          allowEncode: true,
+          resolution: { width: 480, height: 270 },
+        },
         202,
       ),
     )
@@ -427,16 +446,56 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     assert.equal(j.result.codec, format === 'webm' ? 'vp9' : 'h264')
     assert.equal(j.result.audio, format === 'webm' ? 'opus' : 'aac')
   }
+  const { groups } = await call('groups', { ids, mode: 'fixed', size: 2 })
+  assert.deepEqual(
+    groups.map((g) => g.ids),
+    [ids.slice(0, 2), ids.slice(2)],
+  )
+  const batch = { groups, chapters: true }
+  const before = (await call('jobs')).length
+  assert.deepEqual(
+    (await call('batches/plan', batch)).map((b) => b.plan.copy),
+    [true, false],
+  )
+  await call('batches', batch, 409)
+  await call('batches', { ...batch, groups: [groups[0], groups[0]] }, 400)
+  await call(
+    'batches',
+    { ...batch, groups: [groups[0], { ...groups[1], name: '../oops' }], allowEncode: true },
+    400,
+  )
+  assert.equal((await call('jobs')).length, before)
   const long = await call(
     'jobs',
     { ...ordered, allowEncode: true, format: 'webm', resolution: { width: 1920, height: 1080 } },
     202,
   )
   await call('jobs', ordered, 429)
+  const pending = await call('batches', { ...batch, allowEncode: true }, 202)
+  assert.deepEqual(
+    pending.map((j) => j.status),
+    ['queued', 'queued'],
+  )
+  await call('files/' + ids[3], undefined, 409, 'DELETE')
+  cookie = undefined
+  assert.deepEqual(await call('jobs'), [])
+  await call('jobs/' + pending[0].id + '/cancel', {}, 404)
+  cookie = owner
+  const cancelled = await call('jobs/' + pending[1].id + '/cancel', {})
+  assert.equal(cancelled.status, 'cancelled')
+  assert.equal(cancelled.elapsed, 0)
+  const retried = await call('jobs/' + cancelled.id + '/retry', {}, 202)
+  assert.notEqual(retried.id, cancelled.id)
   await call('jobs/' + long.id, undefined, 409, 'DELETE')
   await pause(350)
   await call('jobs/' + long.id + '/cancel', {})
   await finish(long, 'cancelled')
+  const firstGroup = await finish(pending[0])
+  const nextGroup = await finish(retried)
+  assert.ok(firstGroup.job.ended <= nextGroup.job.started)
+  assert.equal(firstGroup.job.result.name, groups[0].name + '.mp4')
+  assert.equal(nextGroup.job.result.width, 360)
+  assert.equal((await call('jobs/' + nextGroup.job.id + '/download')).length, nextGroup.job.result.size)
   await pause(120)
   assert.equal(
     (await readdir(dir)).some((s) => s.startsWith('task-')),

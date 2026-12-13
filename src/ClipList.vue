@@ -18,6 +18,7 @@ import {
   Check,
   Zap,
   Scissors,
+  Sparkles,
 } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
 import { kept, edited, stamp, type Ranges } from './timeline'
@@ -33,6 +34,8 @@ const clips = defineModel<Clip[]>({ required: true })
 const busy = defineModel<boolean>('busy', { required: true })
 const emit = defineEmits<{
   edit: [id: string]
+  batch: []
+  smartcut: []
   limits: [value: Config['limits']]
   'update:audioIndexes': [value: Record<string, number>]
 }>()
@@ -135,12 +138,15 @@ type FolderPicker = (options?: {
   id?: string
   mode?: 'read' | 'readwrite'
 }) => Promise<FileSystemDirectoryHandle>
-async function collectVideos(handle: FileSystemDirectoryHandle, files: File[]) {
+const folders = new WeakMap<File, string>()
+async function collectVideos(handle: FileSystemDirectoryHandle, files: File[], folder = handle.name) {
   for await (const entry of handle.values()) {
     if (entry.kind === 'directory') {
-      await collectVideos(entry as FileSystemDirectoryHandle, files)
+      await collectVideos(entry as FileSystemDirectoryHandle, files, folder + '/' + entry.name)
     } else if (extensions.includes(entry.name.split('.').pop()?.toLowerCase() || '')) {
-      files.push(await (entry as FileSystemFileHandle).getFile())
+      const f = await (entry as FileSystemFileHandle).getFile()
+      folders.set(f, folder)
+      files.push(f)
     }
   }
 }
@@ -214,10 +220,15 @@ async function add(files: File[]) {
         const i = cursor++
         const file = input[i]
         try {
-          added[i] = await upload(file, (n) => {
-            loaded[i] = n
-            report()
-          })
+          const folder = folders.get(file) || file.webkitRelativePath?.split('/').slice(0, -1).join('/')
+          added[i] = await upload(
+            file,
+            (n) => {
+              loaded[i] = n
+              report()
+            },
+            props.config?.batches ? folder : undefined,
+          )
           loaded[i] = file.size
           // Rebuild from the original order even when several requests finish together.
           const next = base.concat(added.filter(Boolean))
@@ -417,7 +428,24 @@ async function removeByIds(ids: string[]) {
           <button class="secondary" :disabled="disabled" @click="emit('edit', clips[0].id)">
             <Scissors />预览与剪辑
           </button>
-          <span>{{ hasCuts ? '已剪去 ' + stamp(duration - keptDuration) : '调整起止点，试听拼接处' }}</span>
+          <button
+            v-if="config.batches"
+            class="secondary"
+            :disabled="disabled || clips.length < 2"
+            @click="emit('batch')"
+          >
+            <ListVideo />智能分组
+          </button>
+          <button
+            v-if="config.smartCut"
+            class="secondary"
+            :disabled="disabled || clips.length < 2"
+            title="至少 2 个视频才能识别重复片头片尾"
+            @click="emit('smartcut')"
+          >
+            <Sparkles />去片头片尾
+          </button>
+          <span v-if="hasCuts">已剪去 {{ stamp(duration - keptDuration) }}</span>
         </div>
         <div class="row cols">
           <span></span><span>序号</span><span>文件名</span><span>格式</span><span>分辨率</span
@@ -503,7 +531,7 @@ async function removeByIds(ids: string[]) {
                 "
               >
                 <option v-for="(t, i) in c.audios" :key="t.index" :value="i">
-                    音轨 {{ Number(i) + 1 }} · {{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}
+                  音轨 {{ Number(i) + 1 }} · {{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}
                 </option>
               </select>
               <button

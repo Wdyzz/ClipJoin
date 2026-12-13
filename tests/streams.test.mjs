@@ -7,6 +7,7 @@ import path from 'node:path'
 import { detect, ffmpeg, ffprobe, probe, root, run } from '../server/media.mjs'
 import { plan } from '../server/plan.mjs'
 import { execute } from '../server/jobs.mjs'
+import {chapterList} from '../server/chapters.mjs'
 
 async function setup(t) {
   const dir = await mkdtemp(path.join(root, '.test-streams-'))
@@ -19,6 +20,7 @@ async function setup(t) {
   const merge = async (files, options = {}, devices = [], cancel = false) => {
     const controller = new AbortController()
     const state = { id: randomUUID(), plan: plan(files, options, devices) }
+    if(options.chapters) state.chapters=chapterList(files.map((f,i)=>({id:String(i), info:{...f.info,name:'第'+(i+1)+'段#;=旅行.mp4'}})))
     const job = { state, controller, path: path.join(dir, state.id + '.mp4'), log: '' }
     const promise = execute(job, files, dir)
     if (cancel) setTimeout(() => controller.abort(), 50)
@@ -67,13 +69,13 @@ test('audio-only conversion and direct AVC mux preserve the ordered video packet
   ])
   const r = await packets(red.path),
     b = await packets(blue.path)
-  const direct = await merge([blue, red], { mode: 'copy' })
+  const direct = await merge([blue, red], { mode: 'copy',chapters:true })
   assert.match(direct.log, /"-auto_convert" "0"/)
   assert.deepEqual(await packets(direct.path), b.concat(r))
   const files = [red, voiced, blue]
   assert.equal(plan(files, { mode: 'copy' }, []).blocked, true)
   assert.equal(plan(files, { mode: 'encode' }, []).copyVideo, false)
-  const mixed = await merge(files)
+  const mixed = await merge(files,{chapters:true})
   assert.ok(mixed.state.plan.copyVideo)
   assert.equal(mixed.state.result.audio, 'aac')
   assert.match(mixed.log, /"-c:v" "copy"/)
@@ -112,7 +114,7 @@ test('NVENC P6 uses the ordered part list and stops both workers on cancellation
       ]),
     )
   }
-  const opts = { engine: 'NVENC', mode: 'encode' }
+  const opts = { engine: 'NVENC', mode: 'encode', chapters:true }
   const job = await merge(files, opts, devices)
   assert.ok(job.state.plan.parallel)
   assert.match(job.log, /"-preset" "p6" "-rc" "vbr" "-cq" "16"/)

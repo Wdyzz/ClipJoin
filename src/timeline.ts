@@ -55,3 +55,25 @@ export function compact(clips: Clip[], ranges: Ranges) {
   }
   return out
 }
+// Subtract suggested cut intervals from the current selection. Only narrows:
+// existing user cuts are intersected, never widened.
+export function applyCuts(clip: Clip, ranges: Ranges, cuts: Cut[]) {
+  const spans = ranges[clip.id]?.length ? ranges[clip.id] : full(clip)
+  const result: Cut[] = []
+  for (const span of spans) {
+    let pieces = [{ ...span }]
+    for (const cut of cuts) {
+      const from = Math.max(0, cut.start)
+      const to = Math.min(clip.duration, cut.end)
+      if (!(to > from)) continue
+      pieces = pieces.flatMap((piece) => {
+        const left = { start: piece.start, end: Math.min(piece.end, from) }
+        const right = { start: Math.max(piece.start, to), end: piece.end }
+        return [left, right].filter((part) => part.end - part.start > 1e-8)
+      })
+    }
+    result.push(...pieces)
+  }
+  const keptSpans = result.filter((part) => lengthOf(part) + 1e-8 >= minSpan(clip))
+  return keptSpans.length ? keptSpans : undefined
+}

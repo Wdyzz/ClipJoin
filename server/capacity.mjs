@@ -34,7 +34,7 @@ export function capacity(disk, files, jobs, owner, caps = {}) {
     if (!file.info) outstanding += Math.max(0, file.size - (file.writer?.bytesWritten ?? 0))
   }
   for (const job of jobs.values()) {
-    if (job.state.status === 'running') {
+    if (job.state.status === 'running' || job.state.status === 'queued') {
       const written = job.written ?? 0
       outstanding += Math.max(0, job.budget - written)
       committed += Math.max(job.budget, written)

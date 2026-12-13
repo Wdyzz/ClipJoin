@@ -6,6 +6,7 @@ export type AudioTrack = {
   duration: number
 }
 export type Clip = {
+  folder?: string
   fps: number
   local?: boolean
   id: string
@@ -21,7 +22,9 @@ export type Clip = {
   thumbnail: boolean
 }
 export type Config = {
+  batches?: boolean
   timeline?: boolean
+  smartCut?: boolean
   version?: string
   desktop?: boolean
   smartMerge?: boolean
@@ -30,10 +33,13 @@ export type Config = {
   storage?: string
   outputDir?: string
   limits: {
+    jobs: number
+    queue: number
     parallelUploads?: number
     file: number
     total: number
     count: number
+    segments?: number
     hours: number
     remaining: number
     free: number
@@ -42,6 +48,21 @@ export type Config = {
     slots: number
   }
   devices: { engine: string; scale: boolean }[]
+}
+export type HardwareSample = {
+  cpu: { usage: number; cores: number; model: string }
+  gpus: {
+    name: string
+    util: number
+    enc: number | null
+    dec: number | null
+    memUsed: number
+    memTotal: number
+    temp: number | null
+    power: number | null
+  }[]
+  disk: { read: number; write: number } | null
+  ts: number
 }
 export type Plan = {
   trimmed?: boolean
@@ -64,13 +85,45 @@ export type Plan = {
   gpuScale: boolean
   warning: string
 }
+export type Chapter = { title: string; start: number; end: number }
+export type Group = { name: string; ids: string[] }
+export type SmartCutSuggestion = {
+  clipId: string
+  kind: 'intro' | 'outro'
+  start: number
+  end: number
+  confidence: number
+  verified: boolean
+  note?: string
+}
+export type SmartCutResult = {
+  clips: { id: string; name: string; duration: number }[]
+  suggestions: SmartCutSuggestion[]
+  summary: { introCount: number; outroCount: number; savedSeconds: number; estimatedBytes: number }
+  warnings: string[]
+}
+export type AnalyzeState = {
+  id: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+  stage: string
+  percent: number
+  processed: number
+  total: number
+  error?: string
+  warnings?: string[]
+}
 export type Job = {
+  name: string
+  created: number
+  batchId?: string
+  chapters?: Chapter[]
+  count: number
   savedPath?: string
   saveError?: string
   id: string
   plan: Plan
   acceleration: string
-  status: 'running' | 'done' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
   stage: string
   percent: number
   elapsed: number
@@ -91,10 +144,16 @@ export async function api<T>(path: string, body?: object, method = body ? 'POST'
   if (!res.ok || (data.error && !data.status)) throw new Error(data.error || '请求失败')
   return data
 }
-export function upload(file: File, progress: (n: number) => void): Promise<Clip> {
+export function upload(file: File, progress: (n: number) => void, folder?: string): Promise<Clip> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/files?name=' + encodeURIComponent(file.name))
+    xhr.open(
+      'POST',
+      '/api/files?' +
+        (folder ? 'folder=' + encodeURIComponent(folder) + '&' : '') +
+        'name=' +
+        encodeURIComponent(file.name),
+    )
     xhr.setRequestHeader('Content-Type', 'application/octet-stream')
     xhr.setRequestHeader('X-ClipJoin', '1')
     xhr.responseType = 'json'
