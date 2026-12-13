@@ -1,0 +1,438 @@
+import express from 'express'
+import { execFileSync } from 'node:child_process'
+import { isIP } from 'node:net'
+import { randomUUID, randomBytes, createHmac } from 'node:crypto'
+import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { createWriteStream } from 'node:fs'
+import { mkdir, rm, readdir, stat, statfs } from 'node:fs/promises'
+import { detect, probe, root, inputFlags, ffmpeg, run } from './media.mjs'
+import { plan, filename, check } from './plan.mjs'
+import { execute } from './jobs.mjs'
+import { capacity, diskSpace, MiB, outputBudget } from './capacity.mjs'
+
+function limit(name, fallback) {
+  const n = Number(process.env[name] ?? fallback)
+  check(Number.isSafeInteger(n) && n > 0, name + ' 必须是正整数')
+  return n
+}
+const host = process.env.HOST || '127.0.0.1'
+const autoOpen = process.platform === 'win32' && process.argv.includes('--open')
+// Leave a previous instance and its in-memory downloads intact during a local upgrade.
+async function launcherPort() {
+  if (!autoOpen || host !== '127.0.0.1' || process.env.PORT || process.env.DATA_DIR) return 3000
+  let vacant
+  for (const candidate of [3000, 3001, 3002]) {
+    try {
+      const response = await fetch('http://127.0.0.1:' + candidate + '/api/config', {
+        signal: AbortSignal.timeout(1500),
+        redirect: 'error',
+      })
+      const config = await response.json()
+      if (Array.isArray(config.devices) && Number.isFinite(config.limits?.remaining) && config.deleteResult)
+        return candidate
+    } catch (err) {
+      if (err.cause?.code === 'ECONNREFUSED') vacant ??= candidate
+    }
+  }
+  return vacant ?? 3000
+}
+const port = limit('PORT', await launcherPort())
+const cookieName = 'clipjoin_v2_' + port
+const cookiePattern = new RegExp('(?:^|; )' + cookieName + '=([0-9a-f-]{36})[.]([a-f0-9]{64})')
+const localHost = host === '::' || host === '0.0.0.0' ? '127.0.0.1' : host
+const localUrl = new URL(
+  'http://' + (isIP(localHost) === 6 ? '[' + localHost + ']' : localHost) + ':' + port + '/',
+)
+
+async function isClipJoinReady() {
+  try {
+    const response = await fetch(localUrl, { signal: AbortSignal.timeout(2500), redirect: 'error' })
+    return response.ok && (await response.text()).includes('<title>ClipJoin')
+  } catch {
+    return false
+  }
+}
+
+function openBrowser() {
+  console.log('Opening ' + localUrl.href)
+  try {
+    execFileSync('cmd.exe', ['/d', '/c', 'start', '', localUrl.href], {
+      windowsHide: true,
+      stdio: 'inherit',
+    })
+  } catch {
+    console.error('Could not open the default browser. Open this URL manually: ' + localUrl.href)
+    process.exitCode = 1
+  }
+}
+
+if (autoOpen) {
+  check(localHost === 'localhost' || isIP(localHost), '自动打开页面时 HOST 需为 localhost 或 IP 地址')
+  if (await isClipJoinReady()) {
+    openBrowser()
+    process.exit(process.exitCode || 0)
+  }
+}
+function optionalBytes(name) {
+  return process.env[name] == null ? Infinity : limit(name) * MiB
+}
+const caps = {
+  file: optionalBytes('FILE_MB'),
+  total: optionalBytes('TOTAL_MB'),
+  storage: optionalBytes('STORAGE_MB'),
+}
+const limits = {
+  count: limit('MAX_FILES', 32),
+  jobs: limit('MAX_JOBS', 2),
+  hours: limit('TTL_HOURS', 2),
+}
+const ttl = limits.hours * 3600000
+const dir = path.resolve(process.env.DATA_DIR || path.join(root, port === 3000 ? '.data' : '.data-' + port))
+await mkdir(dir, { recursive: true })
+const devices = await detect()
+const files = new Map(),
+  jobs = new Map()
+async function readDisk() {
+  try {
+    return await statfs(dir)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    await mkdir(dir, { recursive: true })
+    return statfs(dir)
+  }
+}
+function mb(bytes) {
+  return (bytes / MiB).toFixed(1) + ' MB'
+}
+const secret = randomBytes(32)
+const sign = (id) => createHmac('sha256', secret).update(id).digest('hex')
+const app = express()
+app.disable('x-powered-by')
+app.use('/api', (req, res, next) => {
+  res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+  check(!req.headers.origin || new URL(req.headers.origin).host === req.headers.host, '仅支持同源请求', 403)
+  if (req.method !== 'GET') check(req.headers['x-clipjoin'] === '1', '请求头无效', 403)
+  let [, id, sig] = req.headers.cookie?.match(cookiePattern) || []
+  if (!id || sig !== sign(id)) {
+    id = randomUUID()
+    res.cookie(cookieName, id + '.' + sign(id), { httpOnly: true, sameSite: 'strict', path: '/api' })
+  }
+  req.owner = id
+  next()
+})
+app.use(express.json({ limit: '16kb' }))
+function owned(map, id, req) {
+  const x = map.get(id)
+  check(x && x.owner === req.owner, '文件或任务已过期，请重新上传', 404)
+  x.touched = Date.now()
+  return x
+}
+function selection(req) {
+  const ids = req.body?.ids
+  check(
+    Array.isArray(ids) && ids.length >= 2 && ids.length <= limits.count && new Set(ids).size === ids.length,
+    '请选择 2 至 ' + limits.count + ' 个不同的视频',
+  )
+  const clips = ids.map((id) => owned(files, id, req))
+  check(
+    clips.every((f) => f.info),
+    '请等待上传完成',
+  )
+  check(clips.reduce((sum, f) => sum + f.size, 0) <= caps.total, '超出任务大小限制', 413)
+  return { clips, preview: plan(clips, req.body, devices) }
+}
+const remove = (file) => rm(file, { force: true, maxRetries: 3 }).catch(console.error)
+async function forget(f) {
+  files.delete(f.id)
+  await Promise.all([remove(f.path), remove(f.thumb)])
+}
+let uploads = 0
+app.get('/api/config', async (req, res) => {
+  const { file, total, remaining, free, reserve, used, count } = capacity(
+    await readDisk(),
+    files,
+    jobs,
+    req.owner,
+    caps,
+  )
+  res.json({
+    limits: {
+      ...limits,
+      file,
+      total,
+      remaining,
+      free,
+      reserve,
+      used,
+      slots: Math.max(0, limits.count - count),
+    },
+    devices,
+    nvPresets: ['p6', 'p4'],
+    deleteResult: true,
+  })
+})
+app.get('/api/session', (req, res) => {
+  const clips = [...files.values()].filter((f) => f.owner === req.owner && f.info)
+  const latest = [...jobs.values()].findLast((j) => j.owner === req.owner)
+  for (const f of clips) f.touched = Date.now()
+  if (latest) latest.touched = Date.now()
+  const state = latest?.state
+  res.json({
+    clips: clips.map((f) => f.info),
+    job: state && { ...state, elapsed: ((state.ended || Date.now()) - state.started) / 1000 },
+  })
+})
+app.post('/api/files', async (req, res) => {
+  check(req.is('application/octet-stream'), '请使用二进制文件流')
+  const name = req.query.name
+  check(
+    typeof name === 'string' &&
+      name.length <= 255 &&
+      !/[\\/<>:*?"|\x00-\x1f]/.test(name) &&
+      /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv)$/i.test(name),
+    '视频文件名或扩展名无效',
+  )
+  const size = Number(req.headers['content-length'])
+  check(Number.isSafeInteger(size) && size > 0, '请选择非空视频，上传需包含文件大小', 400)
+  // Check and reserve in one event-loop turn, before accepting any request bytes.
+  const space = capacity(await readDisk(), files, jobs, req.owner, caps)
+  check(space.count < limits.count && files.size < 512, '文件数达到上限，请先移除文件', 413)
+  check(uploads < 4, '上传服务繁忙，请稍后重试', 429)
+  check(size <= caps.file && space.used + size <= caps.total, '超过手动配置的上传上限', 413)
+  check(
+    size <= space.remaining,
+    '磁盘空间不足，还可上传 ' + mb(space.remaining) + '，请释放空间后重试',
+    507,
+  )
+  check(size <= space.file, '当前单个文件上限为 ' + mb(space.file), 413)
+  const id = randomUUID()
+  const f = {
+    id,
+    owner: req.owner,
+    size,
+    path: path.join(dir, id + '.media'),
+    thumb: path.join(dir, id + '.jpg'),
+    refs: 0,
+  }
+  files.set(id, f)
+  uploads++
+  try {
+    f.writer = createWriteStream(f.path, { flags: 'wx' })
+    await pipeline(req, f.writer)
+    check((await stat(f.path)).size === size, '上传不完整')
+    const media = await probe(f.path)
+    const thumbnail = await run(
+      ffmpeg,
+      [
+        '-v',
+        'error',
+        '-nostdin',
+        ...inputFlags,
+        '-threads',
+        '2',
+        '-i',
+        f.path,
+        '-map',
+        '0:' + media.v.index,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:-1:-1',
+        '-update',
+        '1',
+        f.thumb,
+      ],
+      { timeout: 10000 },
+    ).then(
+      () => true,
+      () => false,
+    )
+    delete f.writer
+    Object.assign(f, media, { touched: Date.now() })
+    Object.assign(f.info, { id, name, thumbnail, format: path.extname(name).slice(1).toUpperCase() })
+    res.status(201).json(f.info)
+  } catch (err) {
+    await forget(f)
+    if (err.status) throw err
+    console.error('探测失败', err.message)
+    res.status(422).json({ error: '上传或探测失败，请检查视频文件和可用空间' })
+  } finally {
+    uploads--
+  }
+})
+app.get('/api/files/:id', (req, res) => res.json(owned(files, req.params.id, req).info))
+app.get('/api/files/:id/thumb', (req, res) =>
+  res.sendFile(owned(files, req.params.id, req).thumb, { dotfiles: 'allow' }),
+)
+app.delete('/api/files/:id', async (req, res) => {
+  const f = owned(files, req.params.id, req)
+  check(f.info && !f.refs, '文件正在使用', 409)
+  await forget(f)
+  res.sendStatus(204)
+})
+app.post('/api/plan', (req, res) => res.json(selection(req).preview))
+app.post('/api/jobs', async (req, res) => {
+  const disk = await readDisk()
+  const { clips, preview } = selection(req)
+  check(!preview.blocked, '无法无损直接合并，请选择自动或高质量转码', 409)
+  check(preview.copy || req.body.allowEncode === true, '为兼容输出格式将进行高质量转码，请先确认', 409)
+  check(
+    [...jobs.values()].filter((j) => !j.state.ended).length < limits.jobs && jobs.size < 512,
+    '任务已满，请稍后重试',
+    429,
+  )
+  const budget = outputBudget(
+    clips.reduce((sum, f) => sum + f.size, 0),
+    preview.copy,
+  )
+  const { headroom } = capacity(disk, files, jobs, req.owner, caps)
+  check(
+    budget <= headroom,
+    '合并预计需要 ' + mb(budget) + '，可用空间为 ' + mb(headroom) + '。请先释放空间',
+    507,
+  )
+  const id = randomUUID()
+  const state = {
+    id,
+    plan: preview,
+    acceleration: preview.acceleration,
+    status: 'running',
+    stage: '准备合并',
+    percent: 0,
+    started: Date.now(),
+  }
+  const job = {
+    state,
+    budget,
+    name: filename(req.body.name ?? '', preview.format),
+    path: path.join(dir, id + '.' + preview.format),
+    owner: req.owner,
+    log: '',
+    controller: new AbortController(),
+  }
+  clips.forEach((f) => f.refs++)
+  jobs.set(id, job)
+  res.status(202).json(state)
+  execute(job, clips, dir).finally(() => {
+    job.touched = Date.now()
+    for (const f of clips) {
+      f.refs--
+      f.touched = job.touched
+    }
+  })
+})
+// Also bound ongoing output growth. The storage volume should have its own hard quota.
+let checking = false
+setInterval(async () => {
+  if (checking) return
+  const running = [...jobs.values()].filter((j) => j.state.status === 'running')
+  if (!running.length && !uploads) return
+  checking = true
+  try {
+    const { free, reserve } = diskSpace(await readDisk())
+    let bytes = [...files.values()].reduce((s, f) => s + f.size, 0)
+    for (const j of jobs.values()) bytes += j.state.result?.size || 0
+    for (const j of running) {
+      const part = path.join(dir, 'task-' + j.state.id, 'output.' + j.state.plan.format)
+      j.written = (await stat(part).catch(() => null))?.size || 0
+      bytes += j.written
+    }
+    if (bytes > caps.storage || free <= reserve) {
+      for (const f of files.values()) {
+        if (f.writer && !f.writer.closed) f.writer.destroy(new Error('磁盘剩余空间不足，已停止上传'))
+      }
+      for (const j of running)
+        if (j.state.status === 'running') {
+          j.storageError = true
+          j.controller.abort(new Error('已达存储上限或磁盘空间不足'))
+        }
+    }
+  } catch (err) {
+    console.error(err)
+  } finally {
+    checking = false
+  }
+}, 2000).unref()
+app.get('/api/jobs/:id', (req, res) => {
+  const { state } = owned(jobs, req.params.id, req)
+  res.json({ ...state, elapsed: ((state.ended || Date.now()) - state.started) / 1000 })
+})
+app.get('/api/jobs/:id/log', (req, res) => res.json({ log: owned(jobs, req.params.id, req).log }))
+app.post('/api/jobs/:id/cancel', (req, res) => {
+  const j = owned(jobs, req.params.id, req)
+  if (j.state.status === 'running') {
+    j.state.stage = '正在取消'
+    j.controller.abort()
+  }
+  res.json(j.state)
+})
+app.get('/api/jobs/:id/download', (req, res) => {
+  const j = owned(jobs, req.params.id, req)
+  check(j.state.status === 'done', '结果尚未就绪', 409)
+  check(!j.deleting, '文件正在删除', 409)
+  j.downloads = (j.downloads || 0) + 1
+  res.once('close', () => {
+    j.downloads--
+  })
+  res.download(j.path, j.name, { dotfiles: 'allow' })
+})
+app.delete('/api/jobs/:id', async (req, res) => {
+  const job = owned(jobs, req.params.id, req)
+  check(job.state.status === 'done', '只能删除已完成的合并视频', 409)
+  check(!job.downloads, '视频正在下载，请稍后再删除', 409)
+  check(!job.deleting, '文件正在删除', 409)
+  job.deleting = true
+  try {
+    await rm(job.path, { force: true })
+    jobs.delete(job.state.id)
+    res.sendStatus(204)
+  } catch (error) {
+    job.deleting = false
+    console.error('删除成品失败', error.code)
+    res.status(500).json({ error: '无法删除成品，请检查文件是否被占用后重试' })
+  }
+})
+app.use('/api', (req, res) => res.status(404).json({ error: '未知接口' }))
+app.use(express.static(path.join(root, 'dist')))
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err)
+  if (!err.status) console.error(err)
+  res.status(err.status || 500).json({ error: err.status && !err.path ? err.message : '服务器处理失败' })
+})
+
+// A single process owns this private directory. Only sweep generated names.
+async function clean() {
+  const cutoff = Date.now() - ttl
+  for (const f of files.values()) if (f.info && !f.refs && f.touched < cutoff) await forget(f)
+  for (const [id, j] of jobs)
+    if (j.state.ended && !j.downloads && !j.deleting && j.touched < cutoff) {
+      jobs.delete(id)
+      await remove(j.path)
+    }
+  for (const name of await readdir(dir)) {
+    const match = /^(?:task-([\da-f-]{36})|([\da-f-]{36})\.(?:media|jpg|mp4|mov|mkv|webm))$/.exec(name)
+    if (!match) continue
+    const id = match[1] || match[2]
+    if (files.has(id) || jobs.has(id)) continue
+    const file = path.join(dir, name)
+    if ((await stat(file)).mtimeMs < cutoff) await rm(file, { force: true, recursive: !!match[1] })
+  }
+}
+await clean()
+setInterval(() => clean().catch(console.error), 60000).unref()
+const server = app.listen(port, host, async (error) => {
+  if (error) {
+    // Another double-click may have started the service during hardware detection.
+    if (autoOpen && error.code === 'EADDRINUSE' && (await isClipJoinReady())) return openBrowser()
+    console.error(error.code === 'EADDRINUSE' ? 'Port ' + port + ' is already in use.' : error)
+    process.exitCode = 1
+    return
+  }
+  console.log('ClipJoin ' + localUrl.href, devices)
+  if (autoOpen) {
+    console.log('Keep this window open. Press Ctrl+C to stop ClipJoin.')
+    openBrowser()
+  }
+})
+server.requestTimeout = 3600000

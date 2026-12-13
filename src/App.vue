@@ -1,0 +1,494 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch, nextTick } from 'vue'
+import {
+  ElDialog,
+  ElInput,
+  ElInputNumber,
+  ElMessage,
+  ElMessageBox,
+  ElOption,
+  ElProgress,
+  ElSelect,
+} from 'element-plus'
+import {
+  CircleHelp,
+  ShieldCheck,
+  Settings2,
+  RotateCcw,
+  Info,
+  Zap,
+  Cpu,
+  Combine,
+  Download,
+  Trash2,
+  CheckCircle2,
+  TriangleAlert,
+  FileText,
+  HardDrive,
+  XCircle,
+  ArrowRight,
+  MonitorPlay,
+  GripVertical,
+  CircleDashed,
+} from 'lucide-vue-next'
+import ClipList from './ClipList.vue'
+import { api, bytes, clock, collator, type Config, type Plan, type Clip, type Job } from './api'
+
+const config = ref<Config>()
+const clips = ref<Clip[]>([])
+const busy = ref(false)
+const nvPreset = ref<'p4' | 'p6'>('p6')
+const legacyLocal = computed(
+  () => config.value && config.value.limits.free == null && location.hostname === '127.0.0.1',
+)
+const help = ref(false),
+  logs = ref(false),
+  log = ref('')
+const format = ref('mp4'),
+  mode = ref('auto'),
+  resolution = ref('auto'),
+  engine = ref('auto')
+const name = ref(''),
+  fallback = ref('merged_' + Date.now())
+const width = ref(1920),
+  height = ref(1080)
+const preview = ref<Plan>(),
+  planError = ref(''),
+  loading = ref(false)
+const job = ref<Job>(),
+  submitting = ref(false),
+  interrupted = ref(false)
+const running = computed(() => job.value?.status === 'running')
+const deleting = ref(false)
+const locked = computed(() => running.value || submitting.value || deleting.value)
+const presets = [
+  ['auto', '自动（最大分辨率）'],
+  ['1920x1080', '1080p · 1920 × 1080'],
+  ['2560x1440', '2K · 2560 × 1440'],
+  ['3840x2160', '4K · 3840 × 2160'],
+  ['custom', '自定义宽高'],
+]
+const strategies = [
+  ['auto', '智能合并（优先无损）'],
+  ['copy', '仅无损直接合并'],
+  ['encode', '统一编码（高质量转码）'],
+]
+const ids = computed(() => clips.value.map((c) => c.id))
+const options = computed(() => {
+  const [w, h] = resolution.value.split('x').map(Number)
+  return {
+    ids: ids.value,
+    format: format.value,
+    mode: mode.value,
+    engine: engine.value,
+    nvPreset: nvPreset.value,
+    resolution:
+      resolution.value === 'auto'
+        ? 'auto'
+        : resolution.value === 'custom'
+          ? { width: width.value, height: height.value }
+          : { width: w, height: h },
+  }
+})
+const canStart = computed(
+  () =>
+    clips.value.length >= 2 &&
+    !!preview.value &&
+    !preview.value.blocked &&
+    !loading.value &&
+    !busy.value &&
+    !locked.value &&
+    !!config.value,
+)
+const eta = computed(() => {
+  const j = job.value
+  if (j?.eta != null) return clock(j.eta)
+  return j?.percent && j.elapsed ? clock(Math.ceil((j.elapsed * (100 - j.percent)) / j.percent)) : '计算中'
+})
+function reset() {
+  nvPreset.value = 'p6'
+  format.value = 'mp4'
+  mode.value = engine.value = resolution.value = 'auto'
+  width.value = 1920
+  height.value = 1080
+  name.value = ''
+  fallback.value = 'merged_' + Date.now()
+}
+let revision = 0
+watch([options, busy], async () => {
+  const version = ++revision
+  preview.value = undefined
+  planError.value = ''
+  loading.value = false
+  if (busy.value || clips.value.length < 2) return
+  loading.value = true
+  try {
+    const p = await api<Plan>('plan', options.value)
+    if (version === revision) preview.value = p
+  } catch (e) {
+    if (version === revision) planError.value = (e as Error).message
+  } finally {
+    if (version === revision) loading.value = false
+  }
+})
+async function connect() {
+  try {
+    const setup = await api<Config>('config')
+    const session = await api<{ clips: Clip[]; job?: Job }>('session')
+    const order = sessionStorage.getItem('order')?.split(',') || []
+    const rank = (c: Clip) => (order.includes(c.id) ? order.indexOf(c.id) : Infinity)
+    clips.value = session.clips.sort((a, b) => rank(a) - rank(b) || collator.compare(a.name, b.name))
+    job.value = session.job
+    // Old instances cache their latest job until expiry even after its file is removed.
+    if (!setup.deleteResult && session.job?.id === localStorage.getItem('clipjoin.lastDeleted'))
+      job.value = undefined
+    nvPreset.value = session.job?.plan.nvPreset ?? 'p6'
+    config.value = setup
+    if (running.value) void poll()
+  } catch {
+    setTimeout(connect, 3500)
+  }
+}
+watch(ids, (list) => sessionStorage.setItem('order', list.join(',')))
+onMounted(connect)
+async function poll() {
+  if (!job.value || !running.value) return
+  try {
+    job.value = await api<Job>('jobs/' + job.value.id)
+    interrupted.value = false
+  } catch (e) {
+    if ((e as Error).message.includes('过期')) {
+      job.value.status = 'failed'
+      job.value.stage = '任务已过期'
+      job.value.error = '请重新上传文件'
+    } else interrupted.value = true
+  }
+  if (running.value) setTimeout(poll, interrupted.value ? 2500 : 550)
+}
+async function start() {
+  if (!canStart.value) return
+  submitting.value = true
+  try {
+    job.value = await api<Job>('jobs', {
+      ...options.value,
+      name: name.value.trim() || fallback.value,
+      allowEncode: !preview.value?.copy,
+    })
+    interrupted.value = false
+    await nextTick()
+    document.querySelector('.job')?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    void poll()
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    submitting.value = false
+  }
+}
+async function cancel() {
+  try {
+    await api('jobs/' + job.value?.id + '/cancel', {})
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+async function showLog() {
+  try {
+    log.value = (await api<{ log: string }>('jobs/' + job.value?.id + '/log')).log
+    logs.value = true
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+async function deleteResult() {
+  const target = job.value
+  if (locked.value || !target?.result) return
+  deleting.value = true
+  try {
+    await ElMessageBox.confirm(
+      '将从服务器永久删除「' +
+        target.result.name +
+        '」（' +
+        bytes(target.result.size) +
+        '）。上传素材和已下载到本机的文件会保留。',
+      '删除合并视频？',
+      {
+        type: 'warning',
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger',
+        autofocus: false,
+      },
+    )
+    const route = 'jobs/' + target.id
+    if (config.value?.deleteResult) {
+      await api(route, undefined, 'DELETE')
+    } else if (import.meta.env.VITE_UPGRADE_PORT && location.hostname === '127.0.0.1') {
+      const res = await fetch('http://127.0.0.1:' + import.meta.env.VITE_UPGRADE_PORT + '/api/' + route, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: { 'X-ClipJoin': '1' },
+        signal: AbortSignal.timeout(15000),
+      })
+      if (!res.ok) throw new Error('删除失败，请确认视频已完成下载后重试')
+      localStorage.setItem('clipjoin.lastDeleted', target.id)
+    } else {
+      throw new Error('当前服务版本不支持删除，请先保存下载，再重启服务')
+    }
+    if (job.value?.id === target.id) job.value = undefined
+    log.value = ''
+    ElMessage.success('已删除合并视频')
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error((e as Error).message)
+  } finally {
+    deleting.value = false
+  }
+}
+</script>
+
+<template>
+  <header class="top">
+    <div class="wrap">
+      <div class="brand">
+        <svg width="37" height="37" viewBox="0 0 40 40" aria-hidden="true">
+          <path fill="#a8adff" d="M3 11Q3 4 10 4H22Q29 4 29 11V24Q29 31 22 31H10Q3 31 3 24Z" />
+          <rect x="10" y="10" width="28" height="27" rx="7" fill="#5954ed" />
+          <path d="M20 18Q20 16 22 17L31 22.5Q32 23.5 31 24.5L22 30Q20 31 20 29Z" fill="white" /></svg
+        >ClipJoin
+      </div>
+      <div class="links">
+        <span class="online" :class="{ waiting: !config }">{{
+          config ? '服务已连接' : '正在连接服务'
+        }}</span><i></i><button @click="help = true"><CircleHelp />使用帮助</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <div>
+        <h1>视频合并</h1>
+        <p>将多个视频按顺序合并为一个文件，优先保留原始画质。</p>
+      </div>
+      <span v-if="config" class="chip"
+        ><Cpu />{{
+          config.devices[0]?.engine ? config.devices[0].engine + ' GPU 加速可用' : 'CPU 回退可用'
+        }}</span
+      >
+    </div>
+    <p v-if="legacyLocal" class="note legacy">
+      <Info />当前窗口使用旧版固定限额。双击 start.cmd 可打开自动计算磁盘额度的新版。
+    </p>
+    <div class="layout">
+      <ClipList
+        v-model="clips"
+        v-model:busy="busy"
+        :config="config"
+        :locked="locked"
+        @limits="config && (config.limits = $event)"
+      />
+      <section class="card settings">
+        <div class="card-head">
+          <h2><Settings2 />输出设置</h2>
+          <button :disabled="locked" @click="reset"><RotateCcw />重置</button>
+        </div>
+        <div class="controls">
+          <div class="field">
+            <label>输出格式</label>
+            <div class="segments">
+              <button
+                v-for="ext in ['mp4', 'mkv', 'mov', 'webm']"
+                :key="ext"
+                :aria-pressed="format === ext"
+                :disabled="locked"
+                @click="format = ext"
+              >
+                {{ ext === 'webm' ? 'WebM' : ext.toUpperCase() }}
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="filename">文件名</label>
+            <el-input
+              id="filename"
+              v-model="name"
+              :placeholder="fallback"
+              :disabled="locked"
+              maxlength="120"
+              clearable
+            >
+              <template #suffix>.{{ format }}</template>
+            </el-input>
+          </div>
+          <div class="field">
+            <label for="resolution">输出分辨率</label>
+            <el-select id="resolution" v-model="resolution" :disabled="locked">
+              <el-option
+                v-for="[v, t] of presets"
+                :key="v"
+                :value="v"
+                :label="
+                  v === 'auto' && preview ? '自动（' + preview.width + ' × ' + preview.height + '）' : t
+                "
+              />
+            </el-select>
+            <div class="dimensions" v-if="resolution === 'custom'">
+              <el-input-number
+                v-model="width"
+                :controls="false"
+                :min="2"
+                :max="8192"
+                :step="2"
+                :disabled="locked"
+                aria-label="宽度"
+              />
+              ×
+              <el-input-number
+                v-model="height"
+                :controls="false"
+                :min="2"
+                :max="8192"
+                :step="2"
+                :disabled="locked"
+                aria-label="高度"
+              />
+            </div>
+          </div>
+          <div class="field">
+            <label for="mode">合并策略</label>
+            <el-select id="mode" v-model="mode" :disabled="locked">
+              <el-option v-for="[v, t] of strategies" :key="v" :value="v" :label="t" />
+            </el-select>
+          </div>
+          <div class="field">
+            <label for="engine">硬件加速</label>
+            <el-select id="engine" v-model="engine" :disabled="locked">
+              <template #prefix><Zap class="bolt" /></template>
+              <el-option value="auto" label="自动选择" />
+              <el-option
+                v-for="d of config?.devices"
+                :key="d.engine"
+                :value="d.engine"
+                :label="d.engine + ' GPU 加速'"
+              />
+              <el-option value="CPU" label="仅使用 CPU" />
+            </el-select>
+          </div>
+          <div v-if="preview?.nvPreset && !preview.blocked" class="field">
+            <label>NVENC 转码速度</label>
+            <div class="segments">
+              <button :disabled="locked" :aria-pressed="nvPreset === 'p6'" @click="nvPreset = 'p6'">
+                画质优先 P6
+              </button>
+              <button :disabled="locked" :aria-pressed="nvPreset === 'p4'" @click="nvPreset = 'p4'">
+                速度优先 P4
+              </button>
+            </div>
+          </div>
+          <div class="note" :class="{ warn: planError || preview?.blocked || (preview && !preview.copy) }">
+            <TriangleAlert v-if="planError || preview?.blocked" /><Info v-else />
+            <div v-if="planError">{{ planError }}</div>
+            <div v-else-if="loading">正在检查视频兼容性…</div>
+            <div v-else-if="preview?.blocked">
+              无法无损直接合并。{{ preview.reasons.join('，') }}，请改用智能合并或高质量转码。
+            </div>
+            <div v-else-if="preview && !preview.copy">
+              <b>为兼容输出格式将进行高质量转码</b>
+              <div>
+                {{ preview.reasons.join('，') }} ·
+                {{ preview.cuda ? 'NVDEC 硬解 · NVENC 编码' : preview.acceleration
+                }}{{ preview.gpuScale ? ' · GPU 缩放' : '' }}{{ preview.copyAudio ? ' · 音频直拷' : '' }}
+              </div>
+              <div v-if="preview.nvPreset === 'p4'">P4 保持 CQ 16，编码更快，细节和文件大小可能变化。</div>
+              <div v-if="preview.warning">{{ preview.warning }}</div>
+            </div>
+            <div v-else-if="preview">可无损直接合并，无需重新编码或 GPU 加速。</div>
+            <div v-else>
+              {{
+                mode === 'encode' || resolution !== 'auto'
+                  ? '指定编码或分辨率时将进行高质量转码。'
+                  : '参数兼容时直接拼接，保留原始画质。'
+              }}
+            </div>
+          </div>
+          <button v-if="!running" class="primary start" :disabled="!canStart" @click="start">
+            <Combine />{{
+              submitting ? '正在创建任务' : job?.status === 'failed' ? '重试合并' : '开始合并'
+            }}
+          </button>
+          <button v-else class="secondary start danger" @click="cancel"><XCircle />取消合并</button>
+        </div>
+      </section>
+    </div>
+    <div v-if="job" class="card job" role="status">
+      <div class="job-head">
+        <h2>
+          <CheckCircle2 v-if="job.status === 'done'" color="#16a879" /><CircleDashed
+            v-else-if="running"
+            class="spin"
+          /><TriangleAlert v-else />{{ job.stage }}
+        </h2>
+        <button @click="showLog"><FileText />查看日志</button>
+      </div>
+      <el-progress v-if="running" :percentage="job.percent" :stroke-width="8" />
+      <div class="stats">
+        <span>{{ job.acceleration }}</span><span>已用 {{ clock(job.elapsed) }}</span
+        ><span v-if="running">预计剩余 {{ eta }}</span>
+        <span v-if="running && job.speed">处理速度 {{ job.speed.toFixed(1) }}×</span>
+        <span v-if="interrupted">连接中断，正在重新查询…</span><span v-if="job.error">{{ job.error }}</span>
+      </div>
+      <div v-if="job.result" class="result">
+        <span
+          ><b>{{ job.result.name }}</b
+          >　{{ job.result.format.toUpperCase() }} · {{ job.result.width }}×{{ job.result.height }} ·
+          {{ clock(job.result.duration) }} · {{ bytes(job.result.size) }}</span
+        >
+        <div class="result-actions">
+          <button class="secondary remove-result" :disabled="locked" @click="deleteResult">
+            <Trash2 />删除
+          </button>
+          <a
+            class="primary"
+            :href="'/api/jobs/' + job.id + '/download'"
+            download
+            @click="deleting && $event.preventDefault()"
+            ><Download />下载视频</a
+          >
+        </div>
+      </div>
+    </div>
+    <footer class="privacy">
+      <ShieldCheck />文件仅在当前服务器处理，闲置 {{ config?.limits.hours || 2 }} 小时后自动清理
+    </footer>
+  </main>
+  <el-dialog v-model="logs" title="任务日志" width="min(760px,92vw)">
+    <pre>{{ log || '暂无日志' }}</pre>
+  </el-dialog>
+  <el-dialog v-model="help" title="使用帮助" width="min(510px,92vw)">
+    <div class="guide">
+      <h3><MonitorPlay />添加视频</h3>
+      <p>
+        至少添加两个视频。选择文件夹会包含子目录中的视频。每次最多
+        {{ config?.limits.count }} 个文件。请在合并结束前保留本页。
+      </p>
+      <h3><HardDrive />磁盘与上传额度</h3>
+      <p v-if="config?.limits.free != null">
+        工作盘当前可用 {{ bytes(config.limits.free) }}，系统预留 {{ bytes(config.limits.reserve) }}。 每上传
+        1 GB，另预留约 2 GB 用于合并。单个视频最多占总额度的 80%，追加时还受剩余额度限制。
+        上传和合并前都会重新检查。转码成品可能比预估更大。
+      </p>
+      <h3><GripVertical />安排顺序</h3>
+      <p>
+        文件名中的数字按 1、2、10
+        排序。拖动行首手柄调整顺序，也可选中手柄后按上下键。手动排序后，新增视频会追加到末尾。
+      </p>
+      <h3><ArrowRight />选择输出</h3>
+      <p>
+        默认按最大像素面积确定画布。手动指定分辨率会等比缩放并补黑边。仅处理首个视频流和首条音轨，转码音频为立体声。转码会有损耗，需完全保留画质时请选择仅无损直接合并。
+      </p>
+      <h3><Zap />硬件加速</h3>
+      <p>
+        无损拼接无需 GPU。支持的素材会使用 NVDEC 硬解和 CUDA 缩放。NVENC 默认画质优先 P6，可选速度优先
+        P4，两者都使用 CQ 16。兼容的 AAC 音轨直接保留。硬件处理失败时自动回退。WebM 转码使用 CPU 编码 VP9。
+      </p>
+    </div>
+  </el-dialog>
+</template>

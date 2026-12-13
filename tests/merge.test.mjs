@@ -1,0 +1,326 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import { mkdtemp, readFile, rm, readdir, writeFile } from 'node:fs/promises'
+import { spawn, execFileSync } from 'node:child_process'
+import { request } from 'node:http'
+import { setTimeout as pause } from 'node:timers/promises'
+import { root, ffmpeg, run, probe, encoders } from '../server/media.mjs'
+import { execute } from '../server/jobs.mjs'
+import { randomUUID } from 'node:crypto'
+import { plan, filename } from '../server/plan.mjs'
+
+test('filename and dimension checks', () => {
+  for (const bad of ['CON', '../video', 'a/b', 'a:b', 'a\\b', 'a\nb']) {
+    assert.throws(() => filename(bad, 'mp4'))
+  }
+  assert.equal(filename('作品.mov', 'mp4'), '作品.mp4')
+  const file = { v: { codec_name: 'h264' }, info: { width: 360, height: 640, duration: 1, fps: 30 } }
+  assert.throws(() => plan([file, file], { resolution: { width: 511, height: 200 } }, []))
+  assert.equal(plan([file, file], { mode: 'encode' }, []).acceleration, 'CPU 回退')
+  assert.throws(() => plan([file, file], { nvPreset: 'p1' }, []))
+})
+
+test('NVDEC and matching stereo AAC respect stream metadata and filters', () => {
+  const devices = [{ engine: 'NVENC', scale: true, cuda: true, cudaPad: true }]
+  const a = { codec_name: 'aac', channels: 2, extradata_hash: 'same', duration: '1.005', start_time: '0' }
+  const v = {
+    codec_name: 'hevc',
+    pix_fmt: 'yuv420p',
+    start_time: '0',
+    r_frame_rate: '30/1',
+    avg_frame_rate: '30/1',
+  }
+  const first = { a, v, info: { width: 1920, height: 1080, duration: 1, fps: 30 } }
+  const next = {
+    ...first,
+    a: { ...a, channel_layout: 'stereo' },
+    info: { ...first.info, width: 1280, height: 720 },
+  }
+  const evaluate = (other, opts = {}) => plan([first, other], opts, devices)
+  assert.equal(evaluate(next).cuda, true)
+  assert.equal(evaluate(next).nvPreset, 'p6')
+  assert.equal(evaluate(next).copyAudio, true)
+  assert.equal(evaluate({ ...next, a: { ...a, extradata_hash: 'different' } }).copyAudio, false)
+  assert.equal(evaluate({ ...next, a: { ...a, duration: '1.5' } }).copyAudio, false)
+  assert.equal(evaluate({ ...next, rotation: 90 }).cuda, false)
+  assert.equal(evaluate(next, { format: 'webm' }).copyAudio, false)
+  assert.equal(evaluate(next, { engine: 'CPU' }).cuda, false)
+  assert.equal(evaluate(first).copy, true)
+})
+
+test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
+  const dir = await mkdtemp(path.join(root, '.test-merge-'))
+  const port = String(32000 + Math.floor(Math.random() * 10000))
+  const server = spawn(process.execPath, ['server/index.mjs'], {
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PORT: port,
+      HOST: '127.0.0.1',
+      DATA_DIR: dir,
+      MAX_JOBS: '1',
+      FILE_MB: '8',
+      STORAGE_MB: '60',
+    },
+  })
+  t.after(async () => {
+    if (server.exitCode === null) {
+      await new Promise((resolve) => {
+        server.once('close', resolve)
+        server.kill()
+      })
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Backend timeout')), 50000)
+    server.stderr.on('data', (data) => console.error(String(data)))
+    server.stdout.on('data', (data) => {
+      if (String(data).includes('ClipJoin http')) {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+    server.once('exit', () => {
+      clearTimeout(timer)
+      reject(new Error('Backend exited'))
+    })
+  })
+  let cookie
+  async function call(route, body, code = 200, method = body ? 'POST' : 'GET') {
+    const file = Buffer.isBuffer(body)
+    const response = await fetch('http://127.0.0.1:' + port + '/api/' + route, {
+      method,
+      headers: {
+        'X-ClipJoin': '1',
+        ...(cookie ? { cookie } : {}),
+        ...(body ? { 'Content-Type': file ? 'application/octet-stream' : 'application/json' } : {}),
+      },
+      body: file ? body : JSON.stringify(body),
+    })
+    cookie ||= response.headers.get('set-cookie')?.split(';')[0]
+    if (response.status !== code) assert.fail(route + ' ' + response.status + ' ' + (await response.text()))
+    if (route.endsWith('/download')) return Buffer.from(await response.arrayBuffer())
+    return code === 204 ? null : response.json()
+  }
+  const { devices, limits } = await call('config')
+  assert.equal(limits.file, 8 * 1024 ** 2)
+  assert.equal(limits.total, 20 * 1024 ** 2)
+  assert.equal(limits.remaining, limits.total)
+  assert.ok(limits.free > limits.reserve)
+  // A concurrent client must see the declared size reserved even before the body is complete.
+  const partial = request('http://127.0.0.1:' + port + '/api/files?name=pending.mp4', {
+    method: 'POST',
+    headers: {
+      'X-ClipJoin': '1',
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': 5 * 1024 ** 2,
+      cookie,
+    },
+  })
+  partial.on('error', () => {})
+  try {
+    partial.write(Buffer.alloc(1024))
+    for (let i = 0; i < 50 && (await call('config')).limits.used === 0; i++) await pause(20)
+    const reserved = (await call('config')).limits
+    assert.equal(reserved.used, 5 * 1024 ** 2)
+    assert.equal(reserved.remaining, 15 * 1024 ** 2)
+  } finally {
+    partial.destroy()
+  }
+  for (let i = 0; i < 50 && (await call('config')).limits.used !== 0; i++) await pause(20)
+  assert.equal((await call('config')).limits.remaining, limits.total)
+  const ids = []
+  for (const [i, color] of ['red', 'green', 'blue', 'tall'].entries()) {
+    const file = path.join(dir, color + '.mp4')
+    const input =
+      color === 'tall'
+        ? ['testsrc2=s=360x800:d=1']
+        : ['color=c=' + color + ':s=640x360:d=1', '-f', 'lavfi', '-i', 'sine=duration=1']
+    await run(ffmpeg, [
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      ...input,
+      '-c:v',
+      'libx264',
+      '-c:a',
+      'aac',
+      file,
+    ])
+    ids.push((await call('files?name=' + i + '.mp4', await readFile(file), 201)).id)
+  }
+  assert.equal((await call('files/' + ids[3])).width, 360)
+  assert.equal((await call('session')).clips.length, 4)
+  const uploaded = (await call('config')).limits
+  assert.equal(uploaded.slots, limits.count - 4)
+  assert.ok(uploaded.used > 0)
+  assert.equal(uploaded.used + uploaded.remaining, limits.total)
+  const owner = cookie
+  cookie = undefined
+  await call('files/' + ids[0], undefined, 404)
+  cookie = owner
+  await call('files?name=..%2Ffile.mp4', Buffer.from('a'), 400)
+  await call('files?name=bad.mp4', Buffer.from('not media'), 422)
+  const mixed = { ids: [ids[0], ids[3]] }
+  assert.equal((await call('plan', { ...mixed, mode: 'copy' })).blocked, true)
+  await call('jobs', mixed, 409)
+  async function finish(job, status = 'done') {
+    let observed = false
+    for (let i = 0; i < 600 && job.status === 'running'; i++) {
+      await pause(100)
+      job = await call('jobs/' + job.id)
+      if (job.percent > 0 && job.percent < 100) observed = true
+    }
+    const { log } = await call('jobs/' + job.id + '/log')
+    assert.equal(job.status, status, log)
+    console.log(job.stage, job.acceleration, job.result?.format, observed ? 'progress' : '')
+    return { job, log }
+  }
+  const ordered = { ids: [ids[2], ids[0], ids[1]] }
+  const { job: copy, log } = await finish(await call('jobs', ordered, 202))
+  assert.match(log, /"-c" "copy"/)
+  const result = path.join(dir, 'result.mp4')
+  await writeFile(result, await call('jobs/' + copy.id + '/download'))
+  assert.equal((await probe(result)).info.width, 640)
+  const frames = execFileSync(
+    ffmpeg,
+    [
+      '-v',
+      'error',
+      '-i',
+      result,
+      '-vf',
+      'fps=1,scale=1:1',
+      '-pix_fmt',
+      'rgb24',
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    { windowsHide: true },
+  )
+  const dominant = (i) => {
+    const rgb = [...frames.subarray(i * 3, i * 3 + 3)]
+    return rgb.indexOf(Math.max(...rgb))
+  }
+  assert.deepEqual([0, 1, 2].map(dominant), [2, 0, 1])
+  cookie = undefined
+  await call('jobs/' + copy.id, undefined, 404, 'DELETE')
+  cookie = owner
+  assert.ok((await readdir(dir)).includes(copy.id + '.mp4'))
+  await call('jobs/' + copy.id, undefined, 204, 'DELETE')
+  assert.ok(!(await readdir(dir)).includes(copy.id + '.mp4'))
+  await call('jobs/' + copy.id + '/download', undefined, 404)
+  const session = await call('session')
+  assert.equal(session.job, undefined)
+  assert.equal(session.clips.length, 4)
+  const quick = await finish(
+    await call('jobs', { ...ordered, mode: 'encode', nvPreset: 'p4', allowEncode: true }, 202),
+  )
+  assert.equal(quick.job.plan.copyAudio, true)
+  assert.match(quick.log, /"-c:a" "copy"/)
+  if (devices[0]?.cuda) {
+    assert.equal(quick.job.plan.cuda, true)
+    assert.match(quick.log, /"-hwaccel" "cuda"/)
+    assert.match(quick.log, /"-preset" "p4" "-rc" "vbr" "-cq" "16"/)
+    assert.doesNotMatch(quick.log, /hwdownload|软件解码|兼容处理流程/)
+  }
+  const fastPath = path.join(dir, 'quick.mp4')
+  await writeFile(fastPath, await call('jobs/' + quick.job.id + '/download'))
+  const fastMedia = await probe(fastPath)
+  assert.equal(fastMedia.a.sample_rate, '44100')
+  assert.equal(Number(fastMedia.v.nb_frames), 75)
+  const { job, log: gpuLog } = await finish(await call('jobs', { ...mixed, allowEncode: true }, 202))
+  assert.equal(job.result.width, 360)
+  assert.equal(job.result.height, 800)
+  assert.equal(job.result.audio, 'aac')
+  const mixedFile = path.join(dir, 'mixed.mp4')
+  await writeFile(mixedFile, await call('jobs/' + job.id + '/download'))
+  const blackBars = execFileSync(
+    ffmpeg,
+    [
+      '-v',
+      'error',
+      '-ss',
+      '0.5',
+      '-i',
+      mixedFile,
+      '-frames:v',
+      '1',
+      '-pix_fmt',
+      'rgb24',
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    { windowsHide: true },
+  )
+  const redAt = (y) => blackBars[(360 * y + 180) * 3]
+  assert.ok(redAt(200) < 12 && redAt(400) > 200 && redAt(600) < 12)
+  if (devices[0]?.engine === 'NVENC' && devices[0].scale) {
+    assert.match(gpuLog, /scale_cuda/)
+    if (devices[0].cudaPad) assert.match(gpuLog, /pad_cuda/)
+    assert.equal(job.acceleration, 'NVENC GPU 加速', gpuLog)
+  }
+  for (const format of ['mkv', 'mov', 'webm']) {
+    const { job: j } = await finish(
+      await call(
+        'jobs',
+        { ...mixed, format, engine: 'CPU', allowEncode: true, resolution: { width: 480, height: 270 } },
+        202,
+      ),
+    )
+    assert.equal(j.result.width, 480)
+    assert.equal(j.result.codec, format === 'webm' ? 'vp9' : 'h264')
+    assert.equal(j.result.audio, format === 'webm' ? 'opus' : 'aac')
+  }
+  const long = await call(
+    'jobs',
+    { ...ordered, allowEncode: true, format: 'webm', resolution: { width: 1920, height: 1080 } },
+    202,
+  )
+  await call('jobs', ordered, 429)
+  await call('jobs/' + long.id, undefined, 409, 'DELETE')
+  await pause(350)
+  await call('jobs/' + long.id + '/cancel', {})
+  await finish(long, 'cancelled')
+  await pause(120)
+  assert.equal(
+    (await readdir(dir)).some((s) => s.startsWith('task-')),
+    false,
+  )
+  for (const id of ids) await call('files/' + id, undefined, 204, 'DELETE')
+})
+
+test('encoder failure, CPU recovery and failure log', async (t) => {
+  const dir = await mkdtemp(path.join(root, '.test-fallback-'))
+  const input = path.join(dir, 'clip.mp4')
+  const original = encoders.NVENC
+  t.after(async () => {
+    encoders.NVENC = original
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  })
+  await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=320x180:d=1', '-c:v', 'libx264', input])
+  const clip = { path: input, ...(await probe(input)) }
+  const clips = [clip, clip]
+  encoders.NVENC = ['unavailable_encoder']
+  const makeJob = () => ({
+    state: { id: randomUUID(), plan: plan(clips, { mode: 'encode' }, [{ engine: 'NVENC', scale: false }]) },
+    controller: new AbortController(),
+    log: '',
+    name: 'merged.mp4',
+    path: path.join(dir, randomUUID() + '.mp4'),
+  })
+  const failed = makeJob()
+  await execute(failed, [clip, { ...clip, path: path.join(dir, 'missing.media') }], dir)
+  assert.equal(failed.state.status, 'failed')
+  assert.match(failed.log, /missing\.media/)
+  const retry = makeJob()
+  await execute(retry, clips, dir)
+  assert.equal(retry.state.status, 'done', retry.log)
+  assert.match(retry.state.acceleration, /CPU 回退/)
+})

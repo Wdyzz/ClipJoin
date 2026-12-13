@@ -1,0 +1,218 @@
+import { mkdir, writeFile, rename, rm } from 'node:fs/promises'
+import path from 'node:path'
+import { encoders, deviceArgs, scaleFilter, inputFlags, run, probe, ffmpeg } from './media.mjs'
+
+const concatInput = ['-f', 'concat', '-safe', '0', '-protocol_whitelist', 'file', '-i', 'list.txt']
+
+function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
+  const { width: w, height: h, hasAudio, fps, format } = plan
+  const filterAudio = hasAudio && !copyAudio
+  const inputs = []
+  const filters = []
+  let labels = ''
+  for (const [i, file] of files.entries()) {
+    if (cuda) inputs.push('-hwaccel', 'cuda', '-hwaccel_device', 'gpu', '-hwaccel_output_format', 'cuda')
+    inputs.push(...inputFlags, '-threads', cuda ? '1' : files.length <= 3 ? '6' : '2', '-i', file.path)
+    const even = (n) => Math.max(2, Math.round(n / 2) * 2)
+    const sw = Math.min(w, even(h * file.aspect))
+    const sh = Math.min(h, even(w / file.aspect))
+    const scale = gpuScale && (sw !== file.info.width || sh !== file.info.height) ? codec : null
+    const video = ['setpts=PTS-STARTPTS']
+    if (file.v.avg_frame_rate !== file.v.r_frame_rate || Math.abs(file.info.fps - fps) > 1e-6)
+      video.push('fps=' + fps.toFixed(6))
+    if (cuda) {
+      // Allocate output surfaces on the GPU so encoder lookahead cannot exhaust the NVDEC pool.
+      video.push('scale_cuda=' + sw + ':' + sh + ':format=nv12:interp_algo=lanczos:passthrough=0')
+    } else if (sw !== file.info.width || sh !== file.info.height) {
+      video.push(scaleFilter(scale, sw, sh))
+    }
+    video.push('setsar=1')
+    if (sw !== w || sh !== h)
+      video.push((cuda ? 'pad_cuda=' : 'pad=') + w + ':' + h + ':(ow-iw)/2:(oh-ih)/2:black')
+    if (!cuda) video.push('format=yuv420p')
+    video.push('settb=AVTB')
+    filters.push('[' + i + ':' + file.v.index + ']' + video.join(',') + '[v' + i + ']')
+    labels += '[v' + i + ']'
+    if (filterAudio) {
+      const source = file.a
+        ? '[' + i + ':' + file.a.index + ']aresample=48000:async=1:first_pts=0'
+        : 'anullsrc=r=48000:cl=stereo'
+      filters.push(
+        source +
+          ',aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=' +
+          file.info.duration.toFixed(6) +
+          ',asetpts=PTS-STARTPTS[a' +
+          i +
+          ']',
+      )
+      labels += '[a' + i + ']'
+    }
+  }
+  filters.push(labels + 'concat=n=' + files.length + ':v=1:a=' + (filterAudio ? '1[v][a]' : '0[v]'))
+  if (copyAudio) inputs.push(...concatInput)
+  return [
+    ...(cuda
+      ? ['-init_hw_device', 'cuda=gpu:0', '-filter_hw_device', 'gpu']
+      : gpuScale
+        ? deviceArgs(codec)
+        : []),
+    ...inputs,
+    '-filter_complex_threads',
+    '4',
+    '-filter_complex',
+    filters.join(';'),
+    '-map',
+    '[v]',
+    '-c:v',
+    ...encoders[codec].map((value) => (codec === 'NVENC' && value === 'p6' ? plan.nvPreset : value)),
+    '-fps_mode',
+    'vfr',
+    ...(copyAudio ? ['-map', files.length + ':' + files[0].a.index, '-c:a', 'copy'] : []),
+    ...(filterAudio ? ['-map', '[a]', '-c:a', format === 'webm' ? 'libopus' : 'aac', '-b:a', '256k'] : []),
+  ]
+}
+
+export async function execute(job, files, dir) {
+  const { state, controller } = job
+  const { signal } = controller
+  const p = state.plan
+  const cwd = path.join(dir, 'task-' + state.id)
+  const output = 'output.' + p.format
+  const log = (s) => {
+    job.log = (job.log + s).slice(-65536)
+  }
+  const opts = { cwd, signal, log }
+  async function encode(codec, gpuScale, cuda = false, copyAudio = false) {
+    state.stage = p.copy
+      ? '无损直接拼接'
+      : '高质量转码 · ' + (cuda ? 'NVDEC 硬解' : gpuScale ? 'GPU 缩放' : '等比适配')
+    if (copyAudio) state.stage += ' · 音频直拷'
+    if (codec === 'NVENC') state.stage += ' · ' + p.nvPreset.toUpperCase()
+    state.speed = 0
+    state.eta = null
+    state.percent = 0
+    let lastTime = 0,
+      lastSeconds = 0
+    const progress = (seconds) => {
+      const now = performance.now()
+      if (lastTime && now - lastTime > 200 && seconds > lastSeconds) {
+        const rate = ((seconds - lastSeconds) * 1000) / (now - lastTime)
+        state.speed = state.speed ? state.speed * 0.75 + rate * 0.25 : rate
+        state.eta = Math.max(0, Math.ceil((p.duration - seconds) / state.speed))
+      }
+      lastTime = now
+      lastSeconds = seconds
+      state.percent = Math.max(state.percent, Math.min(99, Math.floor((seconds / p.duration) * 100)))
+    }
+    const operation = p.copy
+      ? [
+          ...concatInput,
+          '-map',
+          '0:' + files[0].v.index,
+          ...(p.hasAudio ? ['-map', '0:' + files[0].a.index] : []),
+          '-c',
+          'copy',
+        ]
+      : transcode(files, p, codec, gpuScale, cuda, copyAudio)
+    // AAC priming may overlap at joins. Let the muxer correct timestamps during copy.
+    await run(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-nostdin',
+        '-y',
+        '-loglevel',
+        'warning',
+        ...(p.copy || copyAudio ? [] : ['-xerror']),
+        '-progress',
+        'pipe:1',
+        '-nostats',
+        ...operation,
+        '-map_chapters',
+        '-1',
+        ...(['mov', 'mp4'].includes(p.format) ? ['-movflags', '+faststart'] : []),
+        output,
+      ],
+      { ...opts, progress, timeout: 24 * 3600000 },
+    )
+  }
+  try {
+    await mkdir(cwd)
+    if (p.copy || p.copyAudio) {
+      // Only internal UUIDs enter the manifest. Paths are relative to this job.
+      await writeFile(
+        path.join(cwd, 'list.txt'),
+        files
+          .map(
+            (f) =>
+              "file '../" +
+              path.basename(f.path) +
+              "'" +
+              (p.copyAudio ? '\nduration ' + f.info.duration.toFixed(6) : ''),
+          )
+          .join('\n'),
+      )
+    }
+    let ok = false
+    if (p.cuda || p.copyAudio) {
+      try {
+        await encode(p.codec, p.gpuScale, p.cuda, p.copyAudio)
+        ok = true
+      } catch (err) {
+        signal.throwIfAborted()
+        log('硬件解码或音频直拷未成功，切回兼容处理流程\n')
+        state.acceleration = p.acceleration + ' · 软件解码'
+      }
+    }
+    if (!ok && p.gpuScale) {
+      try {
+        await encode(p.codec, true)
+        ok = true
+      } catch (err) {
+        signal.throwIfAborted()
+        log('GPU 缩放失败，重试 CPU 缩放 + GPU 编码\n')
+        state.acceleration = p.acceleration + ' · CPU 缩放'
+      }
+    }
+    if (!ok) {
+      try {
+        await encode(p.codec, false)
+      } catch (err) {
+        signal.throwIfAborted()
+        if (['copy', 'CPU', 'VP9'].includes(p.codec)) throw err
+        log('GPU 编码失败，CPU 回退\n')
+        state.acceleration = 'CPU 回退 · libx264'
+        await encode('CPU', false)
+      }
+    }
+    state.stage = '校验输出文件'
+    const info = (await probe(output, opts)).info
+    if (
+      info.width !== p.width ||
+      info.height !== p.height ||
+      !!info.audio !== p.hasAudio ||
+      Math.abs(info.duration - p.duration) > Math.max(0.5, files.length * 0.1, p.duration * 0.01)
+    )
+      throw new Error('输出分辨率、音轨或时长与预期不符')
+    signal.throwIfAborted()
+    await rename(path.join(cwd, output), job.path)
+    signal.throwIfAborted()
+    state.result = { ...info, format: p.format, name: job.name }
+    state.percent = 100
+    state.status = 'done'
+    state.stage = '合并完成'
+  } catch (err) {
+    await rm(job.path, { force: true }).catch((e) => log(e.message))
+    log(err.message + '\n')
+    state.status = signal.aborted && !job.storageError ? 'cancelled' : 'failed'
+    state.stage = state.status === 'cancelled' ? '已取消' : '合并失败'
+    if (job.storageError) state.error = '存储空间不足，请清理后重试'
+    else if (!signal.aborted)
+      state.error = p.copy
+        ? '直接拼接失败，请查看日志或选择高质量转码重试'
+        : '请检查素材或更换编码方式后重试'
+  } finally {
+    await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch((e) => log(e.message))
+    state.ended = Date.now()
+  }
+}
