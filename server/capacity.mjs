@@ -17,15 +17,18 @@ export function outputBudget(bytes, copy) {
 export function capacity(disk, files, jobs, owner, caps = {}) {
   const { free, reserve } = diskSpace(disk)
   let used = 0,
+    localSize = 0,
     count = 0,
     idle = 0,
     outstanding = 0,
     committed = 0
   for (const file of files.values()) {
     if (file.owner === owner) {
-      used += file.size
+      if (!file.local) used += file.size
+      else localSize += file.size
       count++
     }
+    if (file.local) continue
     if (!file.refs) idle += file.size
     committed += file.size
     if (!file.info) outstanding += Math.max(0, file.size - (file.writer?.bytesWritten ?? 0))
@@ -45,7 +48,7 @@ export function capacity(disk, files, jobs, owner, caps = {}) {
   )
   // Each new input needs its own copy and twice its size for a possible transcode.
   const additional = Math.max(0, Math.floor((headroom - outputBudget(idle, false)) / 3))
-  const total = Math.min(used + additional, caps.total ?? Infinity)
+  const total = Math.min(used + additional, Math.max(0, (caps.total ?? Infinity) - localSize))
   const remaining = Math.max(0, total - used)
   const file = Math.min(Math.floor(total * 0.8), remaining, caps.file ?? Infinity)
   return { free, reserve, file, total, remaining, used, count, headroom }

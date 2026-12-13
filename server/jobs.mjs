@@ -1,9 +1,11 @@
-import { mkdir, writeFile, rename, rm } from 'node:fs/promises'
+import { mkdir, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { availableParallelism } from 'node:os'
 import { encoders, deviceArgs, scaleFilter, inputFlags, run, probe, ffmpeg } from './media.mjs'
 
-const concatInput = ['-f', 'concat', '-safe', '0', '-protocol_whitelist', 'file', '-i', 'list.txt']
+import { audioFilter, concatInput, direct, writeList } from './streams.mjs'
+import { parallelEncode } from './parallel.mjs'
+import { saveResult, validateSource } from './desktop.mjs'
 const cores = availableParallelism()
 
 function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
@@ -14,6 +16,7 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
   let labels = ''
   for (const [i, file] of files.entries()) {
     if (cuda) inputs.push('-hwaccel', 'cuda', '-hwaccel_device', 'gpu', '-hwaccel_output_format', 'cuda')
+    if (file.seek) inputs.push('-ss', file.seek.toFixed(6))
     const threads = cuda ? 1 : Math.min(16, Math.max(4, Math.floor(cores / Math.min(files.length, 4))))
     inputs.push(...inputFlags, '-threads', String(threads), '-i', file.path)
     const even = (n) => Math.max(2, Math.round(n / 2) * 2)
@@ -23,7 +26,7 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
     const video = ['setpts=PTS-STARTPTS']
     if (file.v.avg_frame_rate !== file.v.r_frame_rate || Math.abs(file.info.fps - fps) > 1e-6)
       video.push('fps=' + fps.toFixed(6))
-    if (cuda) {
+    if (cuda && (sw !== file.info.width || sh !== file.info.height)) {
       video.push('scale_cuda=' + sw + ':' + sh + ':format=nv12:interp_algo=lanczos:passthrough=0')
     } else if (sw !== file.info.width || sh !== file.info.height) {
       video.push(scaleFilter(scale, sw, sh))
@@ -36,22 +39,12 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
     filters.push('[' + i + ':' + file.v.index + ']' + video.join(',') + '[v' + i + ']')
     labels += '[v' + i + ']'
     if (filterAudio) {
-      const source = file.a
-        ? '[' + i + ':' + file.a.index + ']aresample=48000:async=1:first_pts=0'
-        : 'anullsrc=r=48000:cl=stereo'
-      filters.push(
-        source +
-          ',aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=' +
-          file.info.duration.toFixed(6) +
-          ',asetpts=PTS-STARTPTS[a' +
-          i +
-          ']',
-      )
+      filters.push(audioFilter(file, i))
       labels += '[a' + i + ']'
     }
   }
   filters.push(labels + 'concat=n=' + files.length + ':v=1:a=' + (filterAudio ? '1[v][a]' : '0[v]'))
-  if (copyAudio) inputs.push(...concatInput)
+  if (copyAudio) inputs.push(...concatInput())
   return [
     ...(cuda
       ? ['-init_hw_device', 'cuda=gpu:0', '-filter_hw_device', 'gpu']
@@ -74,28 +67,6 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
   ]
 }
 
-// Split files into two groups with roughly equal total duration (greedy bin-pack).
-function splitFiles(files) {
-  const ordered = [...files].sort((a, b) => b.info.duration - a.info.duration)
-  const a = [],
-    b = []
-  let sa = 0,
-    sb = 0
-  for (const f of ordered) {
-    if (sa <= sb) {
-      a.push(f)
-      sa += f.info.duration
-    } else {
-      b.push(f)
-      sb += f.info.duration
-    }
-  }
-  const order = new Map(files.map((f, i) => [f, i]))
-  a.sort((x, y) => order.get(x) - order.get(y))
-  b.sort((x, y) => order.get(x) - order.get(y))
-  return { a, b, sa, sb }
-}
-
 export async function execute(job, files, dir) {
   const { state, controller } = job
   const { signal } = controller
@@ -109,16 +80,18 @@ export async function execute(job, files, dir) {
 
   // --- Single-process encode with automatic downgrade chain ---
   async function encode(codec, gpuScale, cuda = false, copyAudio = false) {
-    state.stage = p.copy
-      ? '无损直接拼接'
-      : '高质量转码 · ' +
-        (cuda
-          ? 'NVDEC 硬解'
-          : gpuScale
-            ? 'GPU 缩放'
-            : ['NVENC', 'QSV', 'AMF', 'VideoToolbox'].includes(codec)
-              ? 'CPU 解码 + ' + codec + ' 编码'
-              : 'CPU 编码')
+    state.stage = p.copyVideo
+      ? '视频原画直出 · 转换音频'
+      : p.copy
+        ? '无损直接拼接'
+        : '高质量转码 · ' +
+          (cuda
+            ? 'NVDEC 硬解'
+            : gpuScale
+              ? 'GPU 缩放'
+              : ['NVENC', 'QSV', 'AMF', 'VideoToolbox'].includes(codec)
+                ? 'CPU 解码 + ' + codec + ' 编码'
+                : 'CPU 编码')
     if (copyAudio) state.stage += ' · 音频直拷'
     if (codec === 'NVENC') state.stage += ' · ' + p.nvPreset.toUpperCase()
     state.speed = 0
@@ -137,16 +110,8 @@ export async function execute(job, files, dir) {
       lastSeconds = seconds
       state.percent = Math.max(state.percent, Math.min(99, Math.floor((seconds / p.duration) * 100)))
     }
-    const operation = p.copy
-      ? [
-          ...concatInput,
-          '-map',
-          '0:' + files[0].v.index,
-          ...(p.hasAudio ? ['-map', '0:' + files[0].a.index] : []),
-          '-c',
-          'copy',
-        ]
-      : transcode(files, p, codec, gpuScale, cuda, copyAudio)
+    const operation =
+      p.copy || p.copyVideo ? direct(files, p) : transcode(files, p, codec, gpuScale, cuda, copyAudio)
     await run(
       ffmpeg,
       [
@@ -155,7 +120,7 @@ export async function execute(job, files, dir) {
         '-y',
         '-loglevel',
         'warning',
-        ...(p.copy || copyAudio ? [] : ['-xerror']),
+        ...(p.copy || p.copyVideo || copyAudio ? [] : ['-xerror']),
         '-progress',
         'pipe:1',
         '-nostats',
@@ -170,114 +135,21 @@ export async function execute(job, files, dir) {
 
   try {
     await mkdir(cwd)
+    await Promise.all(files.map(validateSource))
 
-    // ---------------------------------------------------------------
-    // Parallel NVENC path: split files into 2 groups, encode both
-    // concurrently on the same GPU, then losslessly concat parts.
-    // Only for pure hardware transcode (no copyAudio path yet).
-    // ---------------------------------------------------------------
+    if (p.copy || p.copyVideo || p.copyAudio)
+      await writeList(cwd, 'list.txt', files, p.copyVideo || p.copyAudio)
     let ok = false
-    if (p.parallel && p.cuda && !p.copyAudio) {
+    if (p.parallel) {
       try {
-        const { a: groupA, b: groupB } = splitFiles(files)
-        log('并行编码：' + groupA.length + ' + ' + groupB.length + ' 段\n')
-        state.stage =
-          'NVENC 并行编码 · ' + p.nvPreset.toUpperCase() + '（' + groupA.length + '+' + groupB.length + ' 段）'
-        state.speed = 0
-        state.eta = null
-        state.percent = 0
-        let lastTime = 0
-        const totalA = groupA.reduce((s, f) => s + f.info.duration, 0)
-        const totalB = groupB.reduce((s, f) => s + f.info.duration, 0)
-        const partADone = { sec: 0 }
-        const partBDone = { sec: 0 }
-        const makeProgress = (mineRef, otherRef) => (seconds) => {
-          const now = performance.now()
-          mineRef.sec = Math.max(mineRef.sec, seconds)
-          const combined = mineRef.sec + otherRef.sec
-          const total = totalA + totalB
-          state.percent = Math.max(state.percent, Math.min(99, Math.floor((combined / total) * 100)))
-          if (lastTime && now - lastTime > 200) {
-            state.speed = state.speed ? state.speed * 0.75 + combined * 1000 / (now - lastTime) * 0.25 : combined * 1000 / (now - lastTime)
-          }
-          lastTime = now
-        }
-        const runPart = async (partFiles, partName, progress) => {
-          await run(
-            ffmpeg,
-            [
-              '-hide_banner',
-              '-nostdin',
-              '-y',
-              '-loglevel',
-              'warning',
-              '-xerror',
-              '-progress',
-              'pipe:1',
-              '-nostats',
-              ...transcode(partFiles, p, p.codec, p.gpuScale, true, false),
-              '-map_chapters',
-              '-1',
-              partName,
-            ],
-            { cwd, signal, log, progress, timeout: 24 * 3600000 },
-          )
-        }
-        // Both NVENC sessions share the GPU and run concurrently on separate queues.
-        await Promise.all([
-          runPart(groupA, 'part-A.' + p.format, makeProgress(partADone, partBDone)),
-          runPart(groupB, 'part-B.' + p.format, makeProgress(partBDone, partADone)),
-        ])
-        // Lossless concat of the two part files (identical codec/params guaranteed).
-        state.stage = '合并并行片段'
-        await writeFile(
-          path.join(cwd, 'parts-list.txt'),
-          ["file 'part-A." + p.format + "'", "file 'part-B." + p.format + "'"].join('\n'),
-        )
-        await run(
-          ffmpeg,
-          [
-            '-hide_banner',
-            '-nostdin',
-            '-y',
-            '-loglevel',
-            'warning',
-            ...concatInput,
-            '-map',
-            '0:v',
-            ...(p.hasAudio ? ['-map', '0:a?'] : []),
-            '-c',
-            'copy',
-            output,
-          ],
-          { cwd, signal, log, timeout: 600000 },
-        )
+        await parallelEncode(files, state, opts, output, transcode)
         ok = true
-        state.acceleration = 'NVENC 并行编码 · ' + p.nvPreset.toUpperCase()
-        log('并行编码完成\n')
       } catch (err) {
         signal.throwIfAborted()
-        log('并行编码失败：' + err.message + '，切回单进程模式\n')
+        log('并行处理未通过：' + err.message + '，切回单进程完整转码\n')
         state.acceleration = p.acceleration + ' · 单进程回退'
+        await rm(path.join(cwd, output), { force: true })
       }
-    }
-
-    // ---------------------------------------------------------------
-    // Single-process downgrade chain (fallback + direct copy path).
-    // ---------------------------------------------------------------
-    if (!ok && (p.copy || p.copyAudio)) {
-      await writeFile(
-        path.join(cwd, 'list.txt'),
-        files
-          .map(
-            (f) =>
-              "file '" +
-              path.relative(cwd, f.path).split(path.sep).join('/') +
-              "'" +
-              (p.copyAudio ? '\nduration ' + f.info.duration.toFixed(6) : ''),
-          )
-          .join('\n'),
-      )
     }
     if (!ok && (p.cuda || p.copyAudio)) {
       try {
@@ -315,7 +187,14 @@ export async function execute(job, files, dir) {
     // Verification and finalization.
     // ---------------------------------------------------------------
     state.stage = '校验输出文件'
-    const info = (await probe(output, opts)).info
+    const { info, v } = await probe(output, opts)
+    if (
+      (p.copy || p.copyVideo) &&
+      v.nb_frames &&
+      files.every((f) => Number(f.v.nb_frames) > 0) &&
+      Number(v.nb_frames) !== files.reduce((sum, f) => sum + Number(f.v.nb_frames), 0)
+    )
+      throw new Error('直接复制后视频帧数不符')
     if (
       info.width !== p.width ||
       info.height !== p.height ||
@@ -323,9 +202,21 @@ export async function execute(job, files, dir) {
       Math.abs(info.duration - p.duration) > Math.max(0.5, files.length * 0.1, p.duration * 0.01)
     )
       throw new Error('输出分辨率、音轨或时长与预期不符')
+    await Promise.all(files.map(validateSource))
     signal.throwIfAborted()
     await rename(path.join(cwd, output), job.path)
     signal.throwIfAborted()
+    if (job.destination) {
+      state.stage = '保存到指定文件夹'
+      state.percent = 99
+      try {
+        Object.assign(state, await saveResult(job.path, job.destination, job.name, signal))
+      } catch (err) {
+        signal.throwIfAborted()
+        log('保存失败 ' + err.message + '\n')
+        state.saveError = '未能写入所选文件夹，请在缓存到期前下载视频。'
+      }
+    }
     state.result = { ...info, format: p.format, name: job.name }
     state.percent = 100
     state.status = 'done'
@@ -336,10 +227,13 @@ export async function execute(job, files, dir) {
     state.status = signal.aborted && !job.storageError ? 'cancelled' : 'failed'
     state.stage = state.status === 'cancelled' ? '已取消' : '合并失败'
     if (job.storageError) state.error = '存储空间不足，请清理后重试'
+    else if (!signal.aborted && err.status === 409) state.error = err.message
     else if (!signal.aborted)
-      state.error = p.copy
-        ? '直接拼接失败，请查看日志或选择高质量转码重试'
-        : '请检查素材或更换编码方式后重试'
+      state.error = p.copyVideo
+        ? '视频直拷或音频转换失败，请检查音轨或选择统一编码重试'
+        : p.copy
+          ? '直接拼接失败，请查看日志或选择高质量转码重试'
+          : '请检查素材或更换编码方式后重试'
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch((e) => log(e.message))
     state.ended = Date.now()

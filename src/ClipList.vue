@@ -16,6 +16,7 @@ import {
   Upload,
   Pencil,
   Check,
+  Zap,
 } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
 import { api, bytes, clock, collator, extensions, upload, type Clip, type Config } from './api'
@@ -44,6 +45,7 @@ watch(
 )
 const hovering = ref(false)
 const pending = ref('')
+const selecting = ref(false)
 const percent = ref(0)
 const disabled = computed(() => busy.value || props.locked || !props.config)
 const total = computed(() => clips.value.reduce((s, f) => s + f.size, 0))
@@ -90,6 +92,28 @@ function pick(event: Event) {
   const files = Array.from(input.files || [])
   input.value = ''
   void add(files)
+}
+const browserMode = ref(false)
+const direct = computed(() => props.config?.desktop && !browserMode.value)
+async function choose(kind: 'files' | 'folder') {
+  if (disabled.value) return
+  if (!direct.value) return kind === 'files' ? fileInput.value?.click() : pickFolder()
+  busy.value = true
+  selecting.value = true
+  pending.value = '请在系统窗口选择素材，选好后将直接读取媒体信息…'
+  try {
+    const result = await api<{ clips: Clip[]; failed: string[] }>('local/import', { kind })
+    const next = [...clips.value, ...result.clips.sort((a, b) => collator.compare(a.name, b.name))]
+    clips.value = manual.value ? next : next.sort((a, b) => collator.compare(a.name, b.name))
+    if (result.failed.length)
+      ElMessage.warning(result.failed.length + ' 个视频无法读取，' + result.failed[0])
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    busy.value = false
+    selecting.value = false
+    pending.value = ''
+  }
 }
 type FolderPicker = (options?: {
   id?: string
@@ -203,7 +227,7 @@ async function remove(items: Clip[]) {
   if (items.length > 1) {
     try {
       await ElMessageBox.confirm(
-        '将删除已上传的 ' + items.length + ' 个视频，电脑上的原文件会保留。',
+        '将移除列表中的 ' + items.length + ' 个视频和上传缓存，电脑上的原文件会保留。',
         '清空列表',
         { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' },
       )
@@ -296,24 +320,38 @@ async function removeByIds(ids: string[]) {
         class="drop"
         :class="{ compact: clips.length, hovering }"
         @dragleave="hovering = false"
-        @click.self="!disabled && fileInput?.click()"
+        @click.self="choose('files')"
       >
         <template v-if="!clips.length">
           <Artwork />
-          <strong>拖拽视频文件到这里</strong>
-          <p>支持 MP4、MOV、MKV、WebM 等多种视频格式</p>
+          <strong>{{ direct ? '从本机直接导入视频' : '拖拽视频文件到这里' }}</strong>
+          <p>
+            {{
+              direct
+                ? '选择视频或文件夹，原片只读，无需上传副本'
+                : '支持 MP4、MOV、MKV、WebM 等多种视频格式'
+            }}
+          </p>
         </template>
-        <span class="drop-label" v-else><Upload />拖拽视频到这里追加</span>
+        <span class="drop-label" v-else
+          ><component :is="direct ? Zap : Upload" />{{ direct ? '本机直读' : '拖拽视频到这里追加' }}</span
+        >
         <div class="pickers">
-          <button class="primary" :disabled="disabled" @click="fileInput?.click()">
-            <Plus />{{ clips.length ? '追加视频' : '添加视频' }}
+          <button class="primary" :disabled="disabled" @click="choose('files')">
+            <component :is="direct ? Zap : Plus" />{{
+              direct ? '极速导入' : clips.length ? '追加视频' : '添加视频'
+            }}
           </button>
-          <button class="secondary" :disabled="disabled" @click="pickFolder">
+          <button class="secondary" :disabled="disabled" @click="choose('folder')">
             <FolderOpen />选择文件夹
           </button>
         </div>
         <small v-if="!clips.length && limits" class="capacity">
-          <span v-if="stale">可用空间暂时无法更新，上传前会重新检查</span>
+          <template v-if="direct">
+            <span>拖放到此处会使用浏览器上传</span>
+            <span>磁盘可用 {{ bytes(limits.free) }}，最多添加 {{ limits.count }} 个视频</span>
+          </template>
+          <span v-else-if="stale">可用空间暂时无法更新，上传前会重新检查</span>
           <span v-else-if="!limits.file" class="space-low">可用空间不足，请先清理磁盘或移除素材</span>
           <template v-else>
             <span>单个文件 ≤ {{ bytes(limits.file) }}　·　总大小 ≤ {{ bytes(limits.total) }}</span>
@@ -322,26 +360,47 @@ async function removeByIds(ids: string[]) {
             >
           </template>
         </small>
+        <button
+          v-if="config?.desktop && !clips.length"
+          class="mode-link"
+          :disabled="disabled"
+          @click="browserMode = !browserMode"
+        >
+          {{ direct ? '切换到浏览器上传' : '切换到本机极速导入' }}
+        </button>
       </div>
       <div v-if="clips.length && limits && limits.remaining != null" class="space-info">
         <HardDrive />
         <span v-if="stale">可用空间暂时无法更新</span>
         <span v-else-if="!limits.slots">已达到 {{ limits.count }} 个视频的数量上限</span>
+        <span v-else-if="direct">磁盘可用 {{ bytes(limits.free) }} · 拖放会上传副本</span>
         <span v-else-if="!limits.file" class="space-low">上传额度不足，请先释放磁盘空间或移除素材</span>
         <template v-else>
           <span>还可上传 {{ bytes(limits.remaining) }}</span>
           <span>单个文件 ≤ {{ bytes(limits.file) }}</span>
           <span>磁盘可用 {{ bytes(limits.free) }}</span>
         </template>
+        <button
+          v-if="config?.desktop"
+          class="mode-link"
+          :disabled="disabled"
+          @click="browserMode = !browserMode"
+        >
+          {{ direct ? '切换到浏览器上传' : '切换到本机极速导入' }}
+        </button>
       </div>
       <div class="upload" v-if="pending">
-        <span>{{ pending }}</span><el-progress :percentage="percent" />
+        <span>{{ pending }}</span><el-progress
+          :percentage="selecting ? 50 : percent"
+          :indeterminate="selecting"
+          :show-text="!selecting"
+        />
       </div>
       <div v-if="clips.length" class="clip-table">
-              <div class="row cols">
+        <div class="row cols">
           <span></span><span>序号</span><span>文件名</span><span>格式</span><span>分辨率</span
-          ><span>时长</span><span>大小</span><span v-if="clips.some(c => (c.audios?.length || 0) > 1)">音轨</span
-          ><span></span>
+          ><span>时长</span><span>大小</span
+          ><span v-if="clips.some((c) => (c.audios?.length || 0) > 1)">音轨</span><span></span>
         </div>
         <Draggable
           v-model="clips"
@@ -391,6 +450,7 @@ async function removeByIds(ids: string[]) {
                 </template>
                 <template v-else>
                   <span :title="c.name">{{ c.name }}</span>
+                  <small v-if="c.local" class="source-tag" title="本机只读，不占用上传缓存">本机</small>
                   <button class="mini" :disabled="disabled" @click.stop="startEdit(c)" title="重命名">
                     <Pencil />
                   </button>
@@ -414,11 +474,9 @@ async function removeByIds(ids: string[]) {
                   }
                 "
               >
-                <option
-                  v-for="(t, i) in c.audios"
-                  :key="t.index"
-                  :value="i"
-                >{{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}</option>
+                <option v-for="(t, i) in c.audios" :key="t.index" :value="i">
+                  {{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}
+                </option>
               </select>
               <button
                 class="danger"

@@ -6,6 +6,7 @@ export type AudioTrack = {
   duration: number
 }
 export type Clip = {
+  local?: boolean
   id: string
   name: string
   format: string
@@ -19,6 +20,9 @@ export type Clip = {
   thumbnail: boolean
 }
 export type Config = {
+  version?: string
+  desktop?: boolean
+  smartMerge?: boolean
   deleteResult?: boolean
   nvPresets?: string[]
   storage?: string
@@ -39,6 +43,8 @@ export type Config = {
 }
 export type Plan = {
   copy: boolean
+  copyVideo?: boolean
+  partial?: boolean
   blocked: boolean
   width: number
   height: number
@@ -55,6 +61,8 @@ export type Plan = {
   warning: string
 }
 export type Job = {
+  savedPath?: string
+  saveError?: string
   id: string
   plan: Plan
   acceleration: string
@@ -72,7 +80,7 @@ export async function api<T>(path: string, body?: object, method = body ? 'POST'
     method,
     headers: { 'X-ClipJoin': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(path.startsWith('local/') ? 900000 : 15000),
   })
   if (res.status === 204) return undefined as T
   const data = await res.json().catch(() => ({ error: '服务响应异常' }))

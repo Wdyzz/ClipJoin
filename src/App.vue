@@ -34,8 +34,10 @@ import {
   Copy,
   Check,
   Smartphone,
+  FolderOpen,
 } from 'lucide-vue-next'
 import ClipList from './ClipList.vue'
+import CacheManager from './CacheManager.vue'
 import QRCode from 'qrcode'
 import { api, bytes, clock, collator, type Config, type Plan, type Clip, type Job } from './api'
 
@@ -53,11 +55,9 @@ const busy = ref(false)
 const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p6')
 const hardware = ref<'auto' | 'gpu' | 'cpu'>(loadedPrefs.hardware || 'auto')
 const legacyLocal = computed(
-  () => config.value && !config.value.limits.parallelUploads && location.hostname === '127.0.0.1',
+  () => config.value && !config.value.version && location.hostname === '127.0.0.1',
 )
-const outputDir = computed(
-  () => config.value?.outputDir || 'cache/.runtime-' + (location.port || 3000),
-)
+const outputDir = computed(() => config.value?.outputDir || 'cache/.runtime-' + (location.port || 3000))
 const help = ref(false),
   logs = ref(false),
   log = ref(''),
@@ -80,10 +80,33 @@ const preview = ref<Plan>(),
 const job = ref<Job>(),
   submitting = ref(false),
   interrupted = ref(false)
+const destination = ref<{ token: string; directory: string }>()
+const choosing = ref(false)
+async function chooseOutput() {
+  choosing.value = true
+  try {
+    const folder = await api<{ token: string; directory: string } | undefined>('local/output', {})
+    if (folder) destination.value = folder
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    choosing.value = false
+  }
+}
+async function cleaned(removed: string[]) {
+  clips.value = clips.value.filter((c) => !removed.includes(c.id))
+  if (job.value && removed.includes(job.value.id)) {
+    job.value = undefined
+    share.value = false
+    log.value = ''
+  }
+  const setup = await api<Config>('config').catch(() => undefined)
+  if (config.value && setup) config.value.limits = setup.limits
+}
 const audioIndexes = ref<Record<string, number>>({})
 const running = computed(() => job.value?.status === 'running')
 const deleting = ref(false)
-const locked = computed(() => running.value || submitting.value || deleting.value)
+const locked = computed(() => running.value || submitting.value || deleting.value || choosing.value)
 const presets = [
   ['auto', '自动（最大分辨率）'],
   ['1920x1080', '1080p · 1920 × 1080'],
@@ -131,6 +154,7 @@ const eta = computed(() => {
   return j?.percent && j.elapsed ? clock(Math.ceil((j.elapsed * (100 - j.percent)) / j.percent)) : '计算中'
 })
 function reset() {
+  destination.value = undefined
   nvPreset.value = 'p6'
   hardware.value = 'auto'
   format.value = 'mp4'
@@ -189,7 +213,7 @@ async function connect() {
     if (!setup.deleteResult && session.job?.id === localStorage.getItem('clipjoin.lastDeleted'))
       job.value = undefined
     const preset = session.job?.plan.nvPreset
-    nvPreset.value = preset === 'p2' || preset === 'p4' || preset === 'p6' ? preset : 'p6'
+    if (preset === 'p2' || preset === 'p4' || preset === 'p6') nvPreset.value = preset
     config.value = setup
     if (running.value) void poll()
   } catch {
@@ -222,6 +246,7 @@ async function start() {
     job.value = await api<Job>('jobs', {
       ...options.value,
       name: name.value.trim() || fallback.value,
+      outputToken: destination.value?.token,
       allowEncode: !preview.value?.copy,
     })
     ;(job.value as unknown as { usedIds: string[] }).usedIds = usedIds
@@ -290,7 +315,7 @@ async function deleteResult() {
         target.result.name +
         '」（' +
         bytes(target.result.size) +
-        '）。上传素材和已下载到本机的文件会保留。',
+        '）。原片、已下载和已另存的成品会保留。',
       '删除合并视频？',
       {
         type: 'warning',
@@ -369,12 +394,14 @@ async function copyShareUrl() {
           <path fill="#a8adff" d="M3 11Q3 4 10 4H22Q29 4 29 11V24Q29 31 22 31H10Q3 31 3 24Z" />
           <rect x="10" y="10" width="28" height="27" rx="7" fill="#5954ed" />
           <path d="M20 18Q20 16 22 17L31 22.5Q32 23.5 31 24.5L22 30Q20 31 20 29Z" fill="white" /></svg
-        >ClipJoin
+        >ClipJoin <small v-if="config?.version" class="version">v{{ config.version }}</small>
       </div>
       <div class="links">
         <span class="online" :class="{ waiting: !config }">{{
           config ? '服务已连接' : '正在连接服务'
-        }}</span><i></i><button @click="help = true"><CircleHelp />使用帮助</button>
+        }}</span><i></i>
+        <CacheManager v-if="config?.version" :disabled="locked || busy" @cleaned="cleaned" />
+        <button @click="help = true"><CircleHelp />使用帮助</button>
       </div>
     </div>
   </header>
@@ -391,7 +418,7 @@ async function copyShareUrl() {
       >
     </div>
     <p v-if="legacyLocal" class="note legacy">
-      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持并行上传和按需加载缩略图的新版。
+      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持本机极速导入的 v1.1。
     </p>
     <div class="layout">
       <ClipList
@@ -434,6 +461,25 @@ async function copyShareUrl() {
             >
               <template #suffix>.{{ format }}</template>
             </el-input>
+          </div>
+          <div v-if="config?.desktop" class="field">
+            <div class="destination-head">
+              <label>保存位置</label>
+              <button v-if="destination" :disabled="locked" @click="destination = undefined">
+                恢复默认
+              </button>
+            </div>
+            <button
+              class="destination"
+              :title="destination?.directory"
+              :disabled="locked || busy"
+              @click="chooseOutput"
+            >
+              <FolderOpen /><span>{{
+                choosing ? '等待选择文件夹…' : destination?.directory || '临时缓存，完成后下载'
+              }}</span>
+              <b>{{ destination ? '更改' : '选择' }}</b>
+            </button>
           </div>
           <div class="field">
             <label for="resolution">输出分辨率</label>
@@ -490,7 +536,14 @@ async function copyShareUrl() {
             </el-select>
           </div>
           <div
-            v-if="preview && !preview.copy && !preview.blocked && preview.codec !== 'CPU' && preview.codec !== 'VP9'"
+            v-if="
+              preview &&
+              !preview.copy &&
+              !preview.copyVideo &&
+              !preview.blocked &&
+              preview.codec !== 'CPU' &&
+              preview.codec !== 'VP9'
+            "
             class="field"
           >
             <label>处理方式</label>
@@ -542,16 +595,26 @@ async function copyShareUrl() {
             <div v-else-if="preview?.blocked">
               无法无损直接合并。{{ preview.reasons.join('，') }}，请改用智能合并或高质量转码。
             </div>
+            <div v-else-if="preview?.copyVideo">
+              <b>视频原画直出，仅转码音频</b>
+              <div>
+                {{ preview.reasons.join('，') }}。视频流直接复制，音频统一为
+                {{ format === 'webm' ? 'Opus' : 'AAC' }}。
+              </div>
+            </div>
             <div v-else-if="preview && !preview.copy">
               <b>为兼容输出格式将进行高质量转码</b>
               <div>
                 {{ preview.reasons.join('，') }} ·
                 {{ preview.cuda ? 'NVDEC 硬解 · NVENC 编码' : preview.acceleration
-                }}{{ !preview.cuda && preview.decode === 'cpu' && preview.codec !== 'CPU'
-                  ? ' · CPU 解码'
-                  : ''
+                }}{{
+                  !preview.cuda && preview.decode === 'cpu' && preview.codec !== 'CPU' ? ' · CPU 解码' : ''
                 }}{{ preview.gpuScale ? ' · GPU 缩放' : '' }}{{ preview.copyAudio ? ' · 音频直拷' : '' }}
               </div>
+              <div v-if="preview.partial">
+                优先转码需要缩放的片段，保留兼容片段的原画。校验失败时按所选预设完整转码。
+              </div>
+              <div v-if="preview.parallel">空间充足时最多两路 NVENC 并行处理。</div>
               <div v-if="preview.nvPreset === 'p2'">P2 为极速预设，保持 CQ 16，编码更快，文件会更大。</div>
               <div v-else-if="preview.nvPreset === 'p4'">
                 P4 保持 CQ 16，编码更快，细节和文件大小可能变化。
@@ -593,6 +656,8 @@ async function copyShareUrl() {
         <span v-if="running && job.speed">处理速度 {{ job.speed.toFixed(1) }}×</span>
         <span v-if="interrupted">连接中断，正在重新查询…</span><span v-if="job.error">{{ job.error }}</span>
       </div>
+      <div v-if="job.savedPath" class="saved-path"><FolderOpen />已保存到 {{ job.savedPath }}</div>
+      <div v-if="job.saveError" class="note warn">{{ job.saveError }}</div>
       <div v-if="job.result" class="result">
         <span
           ><b>{{ job.result.name }}</b
@@ -601,7 +666,7 @@ async function copyShareUrl() {
         >
         <div class="result-actions">
           <button class="secondary remove-result" :disabled="locked" @click="deleteResult">
-            <Trash2 />删除
+            <Trash2 />{{ job.savedPath ? '删除缓存' : '删除' }}
           </button>
           <button class="secondary" :disabled="locked || shareBusy" @click="onShare">
             <Smartphone />扫码分享
@@ -620,7 +685,9 @@ async function copyShareUrl() {
       <span class="privacy-line">
         <ShieldCheck />文件仅在当前服务器处理，闲置 {{ config?.limits.hours || 2 }} 小时后自动清理
       </span>
-      <span class="privacy-line">合并后的视频保存在：<code>{{ outputDir }}</code></span>
+      <span class="privacy-line"
+        >临时缓存目录 <code>{{ outputDir }}</code></span
+      >
     </footer>
   </main>
   <el-dialog v-model="logs" title="任务日志" width="min(760px,92vw)">
@@ -648,6 +715,9 @@ async function copyShareUrl() {
   <el-dialog v-model="help" title="使用帮助" width="min(510px,92vw)">
     <div class="guide">
       <h3><MonitorPlay />添加视频</h3>
+      <p v-if="config?.desktop">
+        极速导入通过系统窗口直接读取原片，合并前请勿移动或修改。拖放会上传副本。在保存位置选择文件夹后，合并完成会自动保存，同名文件自动编号。关闭或刷新页面后需重新选择保存位置。
+      </p>
       <p>
         至少添加两个视频。选择文件夹会包含子目录中的视频。每次最多
         {{ config?.limits.count }} 个文件。请在合并结束前保留本页。
@@ -671,8 +741,8 @@ async function copyShareUrl() {
       <p>
         无损拼接无需 GPU。支持的素材会使用 NVDEC 硬解和 CUDA 缩放。需要补帧或统一帧率时，「自动」会改用 CPU
         解码与缩放，再交给 NVENC 编码，避免显存与内存之间逐帧往返；也可以手动选择 GPU 优先或 CPU 优先。NVENC
-        默认画质优先 P6，可选速度优先 P4 或极速 P2，三者都使用 CQ 16。兼容的 AAC 音轨直接保留。硬件处理失败时自动回退。WebM
-        转码使用 CPU 编码 VP9。
+        默认画质优先 P6，可选速度优先 P4 或极速 P2，三者都使用 CQ 16。兼容的 AAC
+        音轨直接保留。硬件处理失败时自动回退。WebM 转码使用 CPU 编码 VP9。
       </p>
     </div>
   </el-dialog>

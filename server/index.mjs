@@ -1,3 +1,5 @@
+import { cacheRoutes } from './cache.mjs'
+import { localInputs, pick, selectedPath, videoExtension, validateSource } from './desktop.mjs'
 import express from 'express'
 import { execFileSync } from 'node:child_process'
 import { isIP } from 'node:net'
@@ -6,7 +8,7 @@ import { randomUUID, randomBytes, createHmac, timingSafeEqual } from 'node:crypt
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { createWriteStream } from 'node:fs'
-import { mkdir, rm, readdir, stat, statfs } from 'node:fs/promises'
+import { mkdir, rm, readdir, stat, statfs, realpath } from 'node:fs/promises'
 import { detect, probe, root } from './media.mjs'
 import { getThumbnail } from './thumbnails.mjs'
 import { plan, filename, check } from './plan.mjs'
@@ -26,7 +28,7 @@ const storage = 'cache-v1'
 async function launcherPort() {
   if (!autoOpen || host !== '127.0.0.1' || process.env.PORT || process.env.DATA_DIR) return 3000
   let vacant
-  for (const candidate of [3000, 3001, 3002, 3003]) {
+  for (const candidate of [3000, 3001, 3002, 3003, 3004]) {
     try {
       const response = await fetch('http://127.0.0.1:' + candidate + '/api/config', {
         signal: AbortSignal.timeout(1500),
@@ -35,6 +37,7 @@ async function launcherPort() {
       const config = await response.json()
       if (
         config.storage === storage &&
+        config.version === '1.1.0' &&
         Array.isArray(config.devices) &&
         Number.isFinite(config.limits?.parallelUploads) &&
         config.deleteResult
@@ -109,12 +112,29 @@ async function main() {
   await mkdir(cacheRoot, { recursive: true })
   await mkdir(dir, { recursive: true })
   const devices = await detect()
+  const excluded = await Promise.all([cacheRoot, dir].map((folder) => realpath(folder)))
+  const destinations = new Map()
+  const desktop = (req) =>
+    process.platform === 'win32' &&
+    process.env.CLIPJOIN_NATIVE !== '0' &&
+    host === '127.0.0.1' &&
+    req.socket.remoteAddress === '127.0.0.1' &&
+    req.headers.host === localUrl.host
+  function nativeRequest(req, res) {
+    check(desktop(req) && req.headers.origin === localUrl.origin, '仅限本机窗口使用', 403)
+    const controller = new AbortController()
+    res.once('close', () => controller.abort())
+    return controller.signal
+  }
   const files = new Map(),
     jobs = new Map()
   const pad = (n) => String(n).padStart(2, '0')
   function uploadFolder() {
     const now = new Date()
-    return path.join(cacheRoot, now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()))
+    return path.join(
+      cacheRoot,
+      now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()),
+    )
   }
   async function readDisk() {
     try {
@@ -134,7 +154,11 @@ async function main() {
   app.disable('x-powered-by')
   app.use('/api', (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
-    check(!req.headers.origin || new URL(req.headers.origin).host === req.headers.host, '仅支持同源请求', 403)
+    check(
+      !req.headers.origin || new URL(req.headers.origin).host === req.headers.host,
+      '仅支持同源请求',
+      403,
+    )
     if (req.method !== 'GET') check(req.headers['x-clipjoin'] === '1', '请求头无效', 403)
     let [, id, sig] = req.headers.cookie?.match(cookiePattern) || []
     if (!id || sig !== sign(id)) {
@@ -144,6 +168,7 @@ async function main() {
     req.owner = id
     next()
   })
+  app.use('/api/cache/clear', express.json({ limit: '96kb' }))
   app.use(express.json({ limit: '16kb' }))
   function owned(map, id, req) {
     const x = map.get(id)
@@ -154,33 +179,45 @@ async function main() {
   function selection(req) {
     const ids = req.body?.ids
     check(
-      Array.isArray(ids) && ids.length >= 2 && ids.length <= limits.count && new Set(ids).size === ids.length,
+      Array.isArray(ids) &&
+        ids.length >= 2 &&
+        ids.length <= limits.count &&
+        new Set(ids).size === ids.length,
       '请选择 2 至 ' + limits.count + ' 个不同的视频',
     )
-    const clips = ids.map((id) => owned(files, id, req))
+    const originals = ids.map((id) => owned(files, id, req))
     check(
-      clips.every((f) => f.info),
+      originals.every((f) => f.info),
       '请等待上传完成',
     )
-    check(clips.reduce((sum, f) => sum + f.size, 0) <= caps.total, '超出任务大小限制', 413)
-    // Apply per-file audio track selection (default = first audio track).
+    check(originals.reduce((sum, f) => sum + f.size, 0) <= caps.total, '超出任务大小限制', 413)
+    // Snapshot track choices without mutating other previews or running jobs.
     const audioMap = req.body?.audioIndexes || {}
-    for (const f of clips) {
-      const requestedIdx = audioMap[f.id]
-      if (requestedIdx != null && Number.isInteger(requestedIdx)) {
-        const track = f.audios[requestedIdx]
-        check(track != null, '音轨选择无效', 400)
-        f.a = track
-      }
-    }
-    return { clips, preview: plan(clips, req.body, devices) }
+    const clips = originals.map((f) => {
+      const index = audioMap[f.id] ?? 0
+      check(Number.isInteger(index) && (index === 0 || f.audios[index]), '音轨选择无效')
+      return { ...f, a: f.audios[index] }
+    })
+    return { originals, clips, preview: plan(clips, req.body, devices) }
   }
   const remove = (file) => rm(file, { force: true, maxRetries: 3 }).catch(console.error)
   async function forget(f) {
     files.delete(f.id)
     f.thumbnailController?.abort()
     if (f.thumbnailTask) await f.thumbnailTask
-    await Promise.all([remove(f.path), remove(f.thumb)])
+    try {
+      await rm(f.thumb, { force: true })
+      if (!f.local) await rm(f.path, { force: true })
+    } catch (error) {
+      if (!f.info) {
+        console.error('清理失败', error.code)
+        return
+      }
+      delete f.thumbnailTask
+      delete f.thumbnailController
+      files.set(f.id, f)
+      check(false, '无法清理缓存，请关闭占用该文件的程序后重试', 409)
+    }
   }
   let uploads = 0
   app.get('/api/config', async (req, res) => {
@@ -203,6 +240,9 @@ async function main() {
         slots: Math.max(0, limits.count - count),
       },
       devices,
+      version: '1.1.0',
+      desktop: desktop(req),
+      smartMerge: true,
       nvPresets: ['p6', 'p4', 'p2'],
       storage,
       outputDir: dir,
@@ -220,6 +260,88 @@ async function main() {
       job: state && { ...state, elapsed: ((state.ended || Date.now()) - state.started) / 1000 },
     })
   })
+  async function finishImport(f, name) {
+    const media = await probe(f.path)
+    delete f.writer
+    Object.assign(f, media, { touched: Date.now() })
+    Object.assign(f.info, {
+      id: f.id,
+      name,
+      thumbnail: true,
+      local: !!f.local,
+      format: path.extname(name).slice(1).toUpperCase(),
+      audios: media.audios.map((t) => ({
+        index: t.index,
+        codec: t.codec_name,
+        channels: t.channels,
+        language: t.language || '',
+        duration: Number(t.duration?.toFixed(2) || 0),
+      })),
+    })
+  }
+
+  app.post('/api/local/output', async (req, res) => {
+    const signal = nativeRequest(req, res)
+    const [selected] = await pick('output', signal)
+    if (!selected) return res.sendStatus(204)
+    const directory = await selectedPath(selected, excluded)
+    check((await stat(directory)).isDirectory(), '请选择文件夹')
+    const token = randomUUID()
+    destinations.set(req.owner, { token, directory, touched: Date.now() })
+    res.json({ token, directory })
+  })
+  app.post('/api/local/import', async (req, res) => {
+    const signal = nativeRequest(req, res)
+    const kind = req.body?.kind
+    check(kind === 'files' || kind === 'folder', '请选择文件或文件夹')
+    const paths = await pick(kind, signal)
+    if (!paths.length) return res.json({ clips: [], failed: [] })
+    const input = await localInputs(paths, kind, excluded, limits.count, signal)
+    const folder = uploadFolder()
+    await mkdir(folder, { recursive: true })
+    signal.throwIfAborted()
+    const own = [...files.values()].filter((f) => f.owner === req.owner)
+    check(
+      input.length + own.length <= limits.count && input.length + files.size <= 512,
+      '素材数量达到上限，请减少选择',
+      413,
+    )
+    check(
+      input.every((f) => f.size <= caps.file) &&
+        [...own, ...input].reduce((n, f) => n + f.size, 0) <= caps.total,
+      '超过手动配置的素材上限',
+      413,
+    )
+    const batch = input.map((source) => {
+      const id = randomUUID()
+      const f = {
+        ...source,
+        id,
+        owner: req.owner,
+        refs: 0,
+        thumb: path.join(folder, port + '-' + id + '.jpg'),
+      }
+      files.set(id, f)
+      return f
+    })
+    const failed = []
+    let cursor = 0
+    async function worker() {
+      while (cursor < batch.length) {
+        const f = batch[cursor++]
+        const name = path.basename(f.path)
+        try {
+          signal.throwIfAborted()
+          await finishImport(f, name)
+        } catch {
+          await forget(f)
+          failed.push(name)
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(batch.length, 4) }, worker))
+    res.json({ clips: batch.filter((f) => files.has(f.id)).map((f) => f.info), failed })
+  })
   app.post('/api/files', async (req, res) => {
     check(req.is('application/octet-stream'), '请使用二进制文件流')
     const name = req.query.name
@@ -227,7 +349,7 @@ async function main() {
       typeof name === 'string' &&
         name.length <= 255 &&
         !/[\\/<>:*?"|\x00-\x1f]/.test(name) &&
-        /\.(mp4|m4v|mkv|webm|mov|avi|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv)$/i.test(name),
+        videoExtension.test(name),
       '视频文件名或扩展名无效',
     )
     const size = Number(req.headers['content-length'])
@@ -261,22 +383,7 @@ async function main() {
       f.writer = createWriteStream(f.path, { flags: 'wx', highWaterMark: 2 * MiB })
       await pipeline(req, f.writer)
       check((await stat(f.path)).size === size, '上传不完整')
-      const media = await probe(f.path)
-      delete f.writer
-      Object.assign(f, media, { touched: Date.now() })
-      Object.assign(f.info, {
-        id,
-        name,
-        thumbnail: true,
-        format: path.extname(name).slice(1).toUpperCase(),
-        audios: media.audios.map((t) => ({
-          index: t.index,
-          codec: t.codec_name,
-          channels: t.channels,
-          language: t.language || '',
-          duration: Number(t.duration?.toFixed(2) || 0),
-        })),
-      })
+      await finishImport(f, name)
       res.status(201).json(f.info)
     } catch (err) {
       await forget(f)
@@ -305,6 +412,8 @@ async function main() {
   app.get('/api/files/:id/thumb', async (req, res) => {
     const file = owned(files, req.params.id, req)
     check(file.info, '文件仍在上传', 409)
+    if (file.clearing) return res.sendStatus(204)
+    if (file.local) await validateSource(file)
     const ready = await getThumbnail(file)
     if (!ready || !files.has(file.id)) return res.sendStatus(204)
     res.sendFile(file.thumb, { dotfiles: 'allow' })
@@ -318,7 +427,21 @@ async function main() {
   app.post('/api/plan', (req, res) => res.json(selection(req).preview))
   app.post('/api/jobs', async (req, res) => {
     const disk = await readDisk()
-    const { clips, preview } = selection(req)
+    const { originals, clips, preview } = selection(req)
+    let destination
+    if (req.body.outputToken != null) {
+      const chosen = destinations.get(req.owner)
+      check(
+        desktop(req) &&
+          req.headers.origin === localUrl.origin &&
+          chosen &&
+          chosen.token === req.body.outputToken,
+        '保存目录选择已失效，请重新选择',
+        409,
+      )
+      chosen.touched = Date.now()
+      destination = chosen.directory
+    }
     check(!preview.blocked, '无法无损直接合并，请选择自动或高质量转码', 409)
     check(preview.copy || req.body.allowEncode === true, '为兼容输出格式将进行高质量转码，请先确认', 409)
     check(
@@ -326,11 +449,18 @@ async function main() {
       '任务已满，请稍后重试',
       429,
     )
-    const budget = outputBudget(
+    let budget = outputBudget(
       clips.reduce((sum, f) => sum + f.size, 0),
       preview.copy,
     )
     const { headroom } = capacity(disk, files, jobs, req.owner, caps)
+    if (preview.parallel) {
+      if (budget * 2 <= headroom) budget *= 2
+      else {
+        preview.parallel = false
+        preview.partial = false
+      }
+    }
     check(
       budget <= headroom,
       '合并预计需要 ' + mb(budget) + '，可用空间为 ' + mb(headroom) + '。请先释放空间',
@@ -349,18 +479,19 @@ async function main() {
     const job = {
       state,
       budget,
+      destination,
       name: filename(req.body.name ?? '', preview.format),
       path: path.join(dir, id + '.' + preview.format),
       owner: req.owner,
       log: '',
       controller: new AbortController(),
     }
-    clips.forEach((f) => f.refs++)
+    originals.forEach((f) => f.refs++)
     jobs.set(id, job)
     res.status(202).json(state)
     execute(job, clips, dir).finally(() => {
       job.touched = Date.now()
-      for (const f of clips) {
+      for (const f of originals) {
         f.refs--
         f.touched = job.touched
       }
@@ -375,11 +506,20 @@ async function main() {
     checking = true
     try {
       const { free, reserve } = diskSpace(await readDisk())
-      let bytes = [...files.values()].reduce((s, f) => s + f.size, 0)
+      let bytes = [...files.values()].reduce((s, f) => s + (f.local ? 0 : f.size), 0)
       for (const j of jobs.values()) bytes += j.state.result?.size || 0
       for (const j of running) {
-        const part = path.join(dir, 'task-' + j.state.id, 'output.' + j.state.plan.format)
-        j.written = (await stat(part).catch(() => null))?.size || 0
+        const folder = path.join(dir, 'task-' + j.state.id)
+        const names = await readdir(folder).catch(() => [])
+        const sizes = await Promise.all(
+          names.map((name) =>
+            stat(path.join(folder, name)).then(
+              (s) => s.size,
+              () => 0,
+            ),
+          ),
+        )
+        j.written = sizes.reduce((sum, size) => sum + size, 0)
         bytes += j.written
       }
       if (bytes > caps.storage || free <= reserve) {
@@ -426,19 +566,25 @@ async function main() {
     check(job.state.status === 'done', '只能删除已完成的合并视频', 409)
     check(!job.downloads, '视频正在下载，请稍后再删除', 409)
     check(!job.deleting, '文件正在删除', 409)
+    try {
+      await deleteJob(job)
+      res.sendStatus(204)
+    } catch {
+      res.status(500).json({ error: '无法删除成品，请检查文件是否被占用后重试' })
+    }
+  })
+  async function deleteJob(job) {
     job.deleting = true
     try {
       await rm(job.path, { force: true })
       // Also revoke any share tokens pointing to this job.
       for (const [t, ref] of shares) if (ref.jobId === job.state.id) shares.delete(t)
       jobs.delete(job.state.id)
-      res.sendStatus(204)
-    } catch (error) {
+    } finally {
       job.deleting = false
-      console.error('删除成品失败', error.code)
-      res.status(500).json({ error: '无法删除成品，请检查文件是否被占用后重试' })
     }
-  })
+  }
+  cacheRoutes(app, { files, jobs, forget, deleteJob })
 
   // --- Local LAN share (phone scan QR → download) ---
   const shares = new Map() // token → { jobId, expiresAt }
@@ -475,6 +621,10 @@ async function main() {
     const job = jobs.get(ref.jobId)
     check(job && job.state.status === 'done', '视频已被清理或删除', 410)
     check(!job.deleting, '文件正在删除', 409)
+    job.downloads = (job.downloads || 0) + 1
+    res.once('close', () => {
+      job.downloads--
+    })
     res.download(job.path, job.name, { dotfiles: 'allow' })
   })
   // Tell the frontend what LAN addresses the phone can reach.
@@ -490,7 +640,9 @@ async function main() {
   // A single process owns this private directory. Only sweep generated names.
   async function clean() {
     const cutoff = Date.now() - ttl
-    for (const f of files.values()) if (f.info && !f.refs && f.touched < cutoff) await forget(f)
+    for (const [owner, choice] of destinations) if (choice.touched < cutoff) destinations.delete(owner)
+    for (const f of [...files.values()])
+      if (f.info && !f.refs && f.touched < cutoff) await forget(f).catch(console.error)
     for (const [id, j] of jobs)
       if (j.state.ended && !j.downloads && !j.deleting && j.touched < cutoff) {
         jobs.delete(id)
@@ -522,7 +674,8 @@ async function main() {
   const server = app.listen(port, host, async (error) => {
     if (error) {
       // Another double-click may have started the service during hardware detection.
-      if (autoOpen && error.code === 'EADDRINUSE' && (await isClipJoinReady(localUrl))) return openBrowser(localUrl)
+      if (autoOpen && error.code === 'EADDRINUSE' && (await isClipJoinReady(localUrl)))
+        return openBrowser(localUrl)
       console.error(error.code === 'EADDRINUSE' ? 'Port ' + port + ' is already in use.' : error)
       process.exitCode = 1
       return

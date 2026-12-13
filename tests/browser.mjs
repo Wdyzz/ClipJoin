@@ -35,6 +35,8 @@ try {
   const shot = (name) => page.screenshot({ path: path.join(dir, name + '.png'), fullPage: true })
   await page.locator('.capacity').filter({ hasText: '磁盘可用' }).waitFor()
   await shot('empty')
+  const uploadMode = page.getByText('切换到浏览器上传', { exact: true })
+  if (await uploadMode.count()) await uploadMode.click()
   // Hold the first file back so later requests can finish out of order.
   let active = 0,
     peak = 0

@@ -52,8 +52,41 @@ function mismatch(files, stream, fields) {
   return fields.split(' ').some((k) => files.some((f) => f[stream]?.[k] !== files[0][stream]?.[k]))
 }
 
+export function sameVideo(files) {
+  return (
+    !mismatch(
+      files,
+      'v',
+      'codec_name profile level width height pix_fmt time_base r_frame_rate avg_frame_rate sample_aspect_ratio color_space color_transfer color_range color_primaries field_order extradata_hash',
+    ) && files.every((f) => f.rotation === files[0].rotation)
+  )
+}
+
+// Only bypass Annex B conversion for matching length-prefixed AVC packets.
+export function nativeAvc(files, format) {
+  return (
+    ['mp4', 'mov'].includes(format) &&
+    files.every(
+      ({ v }) =>
+        v.codec_name === 'h264' &&
+        v.codec_tag_string === 'avc1' &&
+        String(v.is_avc) === 'true' &&
+        Number(v.nal_length_size) === 4 &&
+        v.extradata_hash &&
+        v.extradata_hash === files[0].v.extradata_hash,
+    )
+  )
+}
+
 export function plan(files, options, devices) {
-  const { format = 'mp4', mode = 'auto', resolution = 'auto', engine = 'auto', hardware = 'auto', nvPreset = 'p6' } = options
+  const {
+    format = 'mp4',
+    mode = 'auto',
+    resolution = 'auto',
+    engine = 'auto',
+    hardware = 'auto',
+    nvPreset = 'p6',
+  } = options
   check(['p2', 'p4', 'p6'].includes(nvPreset), '未知 NVENC 预设')
   check(['auto', 'gpu', 'cpu'].includes(hardware), '未知处理方式')
   check(typeof format === 'string' && Object.hasOwn(containers, format), '未知容器格式')
@@ -68,15 +101,10 @@ export function plan(files, options, devices) {
   if (resolution !== 'auto') reasons.push('已指定输出分辨率')
   if (files.some((f) => f.info.width !== first.info.width || f.info.height !== first.info.height))
     reasons.push('分辨率不一致')
-  if (
-    mismatch(
-      files,
-      'v',
-      'codec_name profile level width height pix_fmt time_base r_frame_rate avg_frame_rate sample_aspect_ratio color_space color_transfer color_range color_primaries field_order extradata_hash',
-    ) ||
-    files.some((f) => f.rotation !== first.rotation)
-  )
+  if (!sameVideo(files) || files.some((f) => f.v.index !== first.v.index))
     reasons.push('视频编码或帧参数不同')
+  const [video, audio] = containers[format]
+  const videoCompatible = !reasons.length && video.includes(first.v.codec_name)
   // Some MP4s omit the stereo label even when their AAC AudioSpecificConfig is identical.
   const stereoAAC =
     first.a?.codec_name === 'aac' &&
@@ -91,36 +119,45 @@ export function plan(files, options, devices) {
   const audioMismatch = mismatch(
     files,
     'a',
-    'codec_name profile sample_fmt time_base sample_rate channels extradata_hash' +
+    'index codec_name profile sample_fmt time_base sample_rate channels extradata_hash' +
       (stereoAAC ? '' : ' channel_layout'),
   )
   if (audioMismatch || files.some((f) => f.layout !== first.layout)) reasons.push('音频或轨道结构不同')
-  const [video, audio] = containers[format]
   if (files.some((f) => !video.includes(f.v.codec_name) || (f.a && !audio.includes(f.a.codec_name))))
     reasons.push(format.toUpperCase() + ' 与源编码不兼容或未验证')
   const copy = !reasons.length
   const blocked = !copy && mode === 'copy'
+  const hasAudio = files.some((f) => f.a)
+  const copyVideo =
+    !copy &&
+    !blocked &&
+    videoCompatible &&
+    hasAudio &&
+    files.every(
+      (f) =>
+        f.v.index === 0 &&
+        f.v.extradata_hash &&
+        Number(f.v.start_time) === 0 &&
+        Number(f.v.duration) > 0 &&
+        (!f.a || Number(f.a.start_time) === 0),
+    )
   const specified = resolution !== 'auto'
   let { width, height } = specified ? resolution || {} : largest.info
-  if (!specified && !copy) {
+  if (!specified && !copy && !copyVideo) {
     width += width % 2
     height += height % 2
   }
   check(
-    [width, height].every((n) => Number.isInteger(n) && n >= 2 && n <= 8192 && (copy || n % 2 === 0)) &&
-      width * height <= 35389440,
+    [width, height].every(
+      (n) => Number.isInteger(n) && n >= 2 && n <= 8192 && (copy || copyVideo || n % 2 === 0),
+    ) && width * height <= 35389440,
     '宽高需为 2 至 8192 的偶数，总像素不超过 35389440',
   )
   const device = devices.find((d) => engine === 'auto' || d.engine === engine)
-  const codec = copy ? 'copy' : format === 'webm' ? 'VP9' : device?.engine || 'CPU'
+  const codec = copy || copyVideo ? 'copy' : format === 'webm' ? 'VP9' : device?.engine || 'CPU'
   const useGPU = !copy && codec === device?.engine
-  const hasAudio = files.some((f) => f.a)
   const fps = Math.max(...files.map((f) => f.info.fps))
-  // Parallel NVENC encoding when the GPU is busy, not when CPU scaling is required.
-  // Only split for NVENC; other hardware encoders have different concurrency limits.
-  const parallel =
-    !copy && codec === 'NVENC' && useGPU && files.length >= 4 && Number.isFinite(fps) && fps <= 60
-  check(copy || (fps >= 1 && fps <= 240), '转码支持 1 至 240 fps')
+  check(copy || copyVideo || (fps >= 1 && fps <= 240), '转码支持 1 至 240 fps')
   const needsRate = files.some(
     (f) => f.v.avg_frame_rate !== f.v.r_frame_rate || Math.abs(f.info.fps - fps) > 1e-6,
   )
@@ -142,9 +179,38 @@ export function plan(files, options, devices) {
         (device.cudaPad || Math.abs(f.aspect - width / height) < 1e-6),
     )
   )
+  const duration = files.reduce((sum, f) => sum + f.info.duration, 0)
+  // Independent encoders must agree on the frame grid. Short batches cost more to remux.
+  const parallel =
+    !blocked &&
+    cuda &&
+    ['mp4', 'mov'].includes(format) &&
+    !needsRate &&
+    fps <= 60 &&
+    files.length >= 2 &&
+    duration >= 20 &&
+    duration >= files.length * 3 &&
+    files.every(
+      (f) =>
+        Number(f.v.start_time) === 0 &&
+        Number(f.v.nb_frames) === Math.round(f.info.duration * fps) &&
+        Math.abs(f.info.duration * fps - Number(f.v.nb_frames)) < 0.01 &&
+        !/smpte2084|arib-std-b67/.test(f.v.color_transfer),
+    )
+  const partial =
+    parallel &&
+    mode === 'auto' &&
+    !specified &&
+    ['mp4', 'mov'].includes(format) &&
+    files.some(
+      (f) =>
+        f.info.width === width && f.info.height === height && f.v.index === 0 && nativeAvc([f], format),
+    ) &&
+    files.some((f) => f.info.width !== width || f.info.height !== height)
   // Only copy tightly aligned AAC tracks. Explicit durations anchor each audio join to video.
   const copyAudio =
     !copy &&
+    !copyVideo &&
     !blocked &&
     format !== 'webm' &&
     !audioMismatch &&
@@ -169,21 +235,25 @@ export function plan(files, options, devices) {
     height,
     hasAudio,
     fps,
-    duration: files.reduce((sum, f) => sum + f.info.duration, 0),
+    duration,
     codec,
     nvPreset: codec === 'NVENC' ? nvPreset : undefined,
     cuda,
     parallel,
-    decode: copy ? undefined : cuda ? 'gpu' : 'cpu',
+    partial,
+    copyVideo,
+    decode: copy || copyVideo ? undefined : cuda ? 'gpu' : 'cpu',
     copyAudio,
-    encoder: copy ? first.info.codec : encoders[codec][0],
-    acceleration: copy
-      ? '直接拼接 · 无需 GPU'
-      : useGPU
-        ? codec + ' GPU 加速'
-        : engine === 'CPU'
-          ? 'CPU 编码'
-          : 'CPU 回退' + (codec === 'VP9' ? ' · VP9' : ''),
+    encoder: copy || copyVideo ? first.info.codec : encoders[codec][0],
+    acceleration: copyVideo
+      ? '视频原画直出 · 仅转码音频'
+      : copy
+        ? '直接拼接 · 无需 GPU'
+        : useGPU
+          ? codec + ' GPU 加速'
+          : engine === 'CPU'
+            ? 'CPU 编码'
+            : 'CPU 回退' + (codec === 'VP9' ? ' · VP9' : ''),
     gpuScale: !!(
       hwPath &&
       useGPU &&
@@ -192,6 +262,7 @@ export function plan(files, options, devices) {
     ),
     warning:
       !copy &&
+      !copyVideo &&
       files.some(
         (f) =>
           /smpte2084|arib-std-b67/.test(f.v.color_transfer) ||
