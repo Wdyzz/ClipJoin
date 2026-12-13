@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch, nextTick } from 'vue'
+import { computed, onMounted, ref, watch, nextTick, reactive } from 'vue'
 import {
   ElDialog,
   ElInput,
@@ -30,15 +30,28 @@ import {
   MonitorPlay,
   GripVertical,
   CircleDashed,
+  QrCode,
+  Copy,
+  Check,
+  Smartphone,
 } from 'lucide-vue-next'
 import ClipList from './ClipList.vue'
+import QRCode from 'qrcode'
 import { api, bytes, clock, collator, type Config, type Plan, type Clip, type Job } from './api'
 
+const PREFS_KEY = 'clipjoin.prefs'
+const loadedPrefs = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')
+  } catch {
+    return {}
+  }
+})()
 const config = ref<Config>()
 const clips = ref<Clip[]>([])
 const busy = ref(false)
-const nvPreset = ref<'p2' | 'p4' | 'p6'>('p6')
-const hardware = ref<'auto' | 'gpu' | 'cpu'>('auto')
+const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p6')
+const hardware = ref<'auto' | 'gpu' | 'cpu'>(loadedPrefs.hardware || 'auto')
 const legacyLocal = computed(
   () => config.value && !config.value.limits.parallelUploads && location.hostname === '127.0.0.1',
 )
@@ -47,21 +60,27 @@ const outputDir = computed(
 )
 const help = ref(false),
   logs = ref(false),
-  log = ref('')
-const format = ref('mp4'),
-  mode = ref('auto'),
-  resolution = ref('auto'),
-  engine = ref('auto')
+  log = ref(''),
+  share = ref(false),
+  shareQr = ref(''),
+  shareUrl = ref(''),
+  shareCopied = ref(false),
+  shareBusy = ref(false)
+const format = ref(loadedPrefs.format || 'mp4'),
+  mode = ref(loadedPrefs.mode || 'auto'),
+  resolution = ref(loadedPrefs.resolution || 'auto'),
+  engine = ref(loadedPrefs.engine || 'auto')
 const name = ref(''),
   fallback = ref('merged_' + Date.now())
-const width = ref(1920),
-  height = ref(1080)
+const width = ref(loadedPrefs.width || 1920),
+  height = ref(loadedPrefs.height || 1080)
 const preview = ref<Plan>(),
   planError = ref(''),
   loading = ref(false)
 const job = ref<Job>(),
   submitting = ref(false),
   interrupted = ref(false)
+const audioIndexes = ref<Record<string, number>>({})
 const running = computed(() => job.value?.status === 'running')
 const deleting = ref(false)
 const locked = computed(() => running.value || submitting.value || deleting.value)
@@ -87,6 +106,7 @@ const options = computed(() => {
     engine: engine.value,
     hardware: hardware.value,
     nvPreset: nvPreset.value,
+    audioIndexes: audioIndexes.value,
     resolution:
       resolution.value === 'auto'
         ? 'auto'
@@ -121,6 +141,26 @@ function reset() {
   fallback.value = 'merged_' + Date.now()
 }
 let revision = 0
+// Persist user-chosen output params so a page refresh doesn't reset them.
+watch(
+  [nvPreset, hardware, format, mode, resolution, engine, width, height],
+  () => {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        nvPreset: nvPreset.value,
+        hardware: hardware.value,
+        format: format.value,
+        mode: mode.value,
+        resolution: resolution.value,
+        engine: engine.value,
+        width: width.value,
+        height: height.value,
+      }),
+    )
+  },
+  { flush: 'post' },
+)
 watch([options, busy], async () => {
   const version = ++revision
   preview.value = undefined
@@ -161,8 +201,10 @@ onMounted(connect)
 async function poll() {
   if (!job.value || !running.value) return
   try {
+    const prevStatus = job.value.status
     job.value = await api<Job>('jobs/' + job.value.id)
     interrupted.value = false
+    if (prevStatus === 'running' && job.value.status === 'done') void cleanUpUsed()
   } catch (e) {
     if ((e as Error).message.includes('过期')) {
       job.value.status = 'failed'
@@ -175,12 +217,14 @@ async function poll() {
 async function start() {
   if (!canStart.value) return
   submitting.value = true
+  const usedIds = ids.value
   try {
     job.value = await api<Job>('jobs', {
       ...options.value,
       name: name.value.trim() || fallback.value,
       allowEncode: !preview.value?.copy,
     })
+    ;(job.value as unknown as { usedIds: string[] }).usedIds = usedIds
     interrupted.value = false
     await nextTick()
     document.querySelector('.job')?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -189,6 +233,36 @@ async function start() {
     ElMessage.error((e as Error).message)
   } finally {
     submitting.value = false
+  }
+}
+async function cleanUpUsed() {
+  const j = job.value as (Job & { usedIds?: string[] }) | undefined
+  const ids = j?.usedIds
+  if (!ids?.length) return
+  const toRemove = ids.filter((id) => clips.value.some((c) => c.id === id))
+  if (!toRemove.length) return
+  try {
+    await ElMessageBox.confirm(
+      '合并完成。是否从列表中移除这 ' + toRemove.length + ' 个已使用的视频，以释放磁盘空间？',
+      '清理已用素材',
+      { confirmButtonText: '立即移除', cancelButtonText: '保留', type: 'info' },
+    )
+  } catch {
+    return
+  }
+  busy.value = true
+  try {
+    for (const id of toRemove) {
+      try {
+        await api('files/' + id, undefined, 'DELETE')
+      } catch (e) {
+        if (!(e as Error).message.includes('过期')) ElMessage.error((e as Error).message)
+      }
+    }
+    clips.value = clips.value.filter((c) => !toRemove.includes(c.id))
+    ElMessage.success('已清理 ' + toRemove.length + ' 个素材')
+  } finally {
+    busy.value = false
   }
 }
 async function cancel() {
@@ -250,6 +324,41 @@ async function deleteResult() {
     deleting.value = false
   }
 }
+
+async function onShare() {
+  const target = job.value
+  if (!target?.result || shareBusy.value) return
+  shareBusy.value = true
+  try {
+    const res = await fetch('/api/jobs/' + target.id + '/share', {
+      method: 'POST',
+      headers: { 'X-ClipJoin': '1' },
+      credentials: 'include',
+    })
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.error || '生成分享链接失败')
+    const port = location.port ? ':' + location.port : ''
+    const host = data.ips?.[0] || location.hostname || 'localhost'
+    shareUrl.value = `${location.protocol}//${host}${port}/s/${data.token}`
+    shareQr.value = await QRCode.toDataURL(shareUrl.value, { margin: 2, width: 256 })
+    shareCopied.value = false
+    share.value = true
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    shareBusy.value = false
+  }
+}
+
+async function copyShareUrl() {
+  try {
+    await navigator.clipboard.writeText(shareUrl.value)
+    shareCopied.value = true
+    setTimeout(() => (shareCopied.value = false), 2000)
+  } catch {
+    ElMessage.warning('浏览器不支持自动复制，请手动选中链接复制')
+  }
+}
 </script>
 
 <template>
@@ -288,6 +397,7 @@ async function deleteResult() {
       <ClipList
         v-model="clips"
         v-model:busy="busy"
+        v-model:audioIndexes="audioIndexes"
         :config="config"
         :locked="locked"
         @limits="config && (config.limits = $event)"
@@ -493,6 +603,9 @@ async function deleteResult() {
           <button class="secondary remove-result" :disabled="locked" @click="deleteResult">
             <Trash2 />删除
           </button>
+          <button class="secondary" :disabled="locked || shareBusy" @click="onShare">
+            <Smartphone />扫码分享
+          </button>
           <a
             class="primary"
             :href="'/api/jobs/' + job.id + '/download'"
@@ -512,6 +625,25 @@ async function deleteResult() {
   </main>
   <el-dialog v-model="logs" title="任务日志" width="min(760px,92vw)">
     <pre>{{ log || '暂无日志' }}</pre>
+  </el-dialog>
+  <el-dialog v-model="share" title="📱 手机扫码下载" width="min(420px,92vw)">
+    <div class="share-body">
+      <p class="share-hint">请确保手机和电脑连接同一个 Wi-Fi</p>
+      <div class="share-qr">
+        <img v-if="shareQr" :src="shareQr" alt="扫码下载" />
+        <div v-else class="share-loading">生成中…</div>
+      </div>
+      <div class="share-link">
+        <code>{{ shareUrl }}</code>
+      </div>
+      <div class="share-actions">
+        <button class="secondary" @click="copyShareUrl">
+          <component :is="shareCopied ? Check : Copy" />{{ shareCopied ? '已复制' : '复制链接' }}
+        </button>
+        <a class="primary" :href="shareUrl" target="_blank"><Download />直接打开</a>
+      </div>
+      <p class="share-note">分享链接 2 小时内有效 · 文件仅在当前电脑处理，不经过任何服务器</p>
+    </div>
   </el-dialog>
   <el-dialog v-model="help" title="使用帮助" width="min(510px,92vw)">
     <div class="guide">

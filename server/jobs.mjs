@@ -24,7 +24,6 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
     if (file.v.avg_frame_rate !== file.v.r_frame_rate || Math.abs(file.info.fps - fps) > 1e-6)
       video.push('fps=' + fps.toFixed(6))
     if (cuda) {
-      // Allocate output surfaces on the GPU so encoder lookahead cannot exhaust the NVDEC pool.
       video.push('scale_cuda=' + sw + ':' + sh + ':format=nv12:interp_algo=lanczos:passthrough=0')
     } else if (sw !== file.info.width || sh !== file.info.height) {
       video.push(scaleFilter(scale, sw, sh))
@@ -75,6 +74,28 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
   ]
 }
 
+// Split files into two groups with roughly equal total duration (greedy bin-pack).
+function splitFiles(files) {
+  const ordered = [...files].sort((a, b) => b.info.duration - a.info.duration)
+  const a = [],
+    b = []
+  let sa = 0,
+    sb = 0
+  for (const f of ordered) {
+    if (sa <= sb) {
+      a.push(f)
+      sa += f.info.duration
+    } else {
+      b.push(f)
+      sb += f.info.duration
+    }
+  }
+  const order = new Map(files.map((f, i) => [f, i]))
+  a.sort((x, y) => order.get(x) - order.get(y))
+  b.sort((x, y) => order.get(x) - order.get(y))
+  return { a, b, sa, sb }
+}
+
 export async function execute(job, files, dir) {
   const { state, controller } = job
   const { signal } = controller
@@ -85,6 +106,8 @@ export async function execute(job, files, dir) {
     job.log = (job.log + s).slice(-65536)
   }
   const opts = { cwd, signal, log }
+
+  // --- Single-process encode with automatic downgrade chain ---
   async function encode(codec, gpuScale, cuda = false, copyAudio = false) {
     state.stage = p.copy
       ? '无损直接拼接'
@@ -124,7 +147,6 @@ export async function execute(job, files, dir) {
           'copy',
         ]
       : transcode(files, p, codec, gpuScale, cuda, copyAudio)
-    // AAC priming may overlap at joins. Let the muxer correct timestamps during copy.
     await run(
       ffmpeg,
       [
@@ -145,11 +167,105 @@ export async function execute(job, files, dir) {
       { ...opts, progress, timeout: 24 * 3600000 },
     )
   }
+
   try {
     await mkdir(cwd)
-    if (p.copy || p.copyAudio) {
-      // Only internal UUIDs enter the manifest. Uploads may sit in a date folder
-      // outside the task directory, so resolve each path relative to this job.
+
+    // ---------------------------------------------------------------
+    // Parallel NVENC path: split files into 2 groups, encode both
+    // concurrently on the same GPU, then losslessly concat parts.
+    // Only for pure hardware transcode (no copyAudio path yet).
+    // ---------------------------------------------------------------
+    let ok = false
+    if (p.parallel && p.cuda && !p.copyAudio) {
+      try {
+        const { a: groupA, b: groupB } = splitFiles(files)
+        log('并行编码：' + groupA.length + ' + ' + groupB.length + ' 段\n')
+        state.stage =
+          'NVENC 并行编码 · ' + p.nvPreset.toUpperCase() + '（' + groupA.length + '+' + groupB.length + ' 段）'
+        state.speed = 0
+        state.eta = null
+        state.percent = 0
+        let lastTime = 0
+        const totalA = groupA.reduce((s, f) => s + f.info.duration, 0)
+        const totalB = groupB.reduce((s, f) => s + f.info.duration, 0)
+        const partADone = { sec: 0 }
+        const partBDone = { sec: 0 }
+        const makeProgress = (mineRef, otherRef) => (seconds) => {
+          const now = performance.now()
+          mineRef.sec = Math.max(mineRef.sec, seconds)
+          const combined = mineRef.sec + otherRef.sec
+          const total = totalA + totalB
+          state.percent = Math.max(state.percent, Math.min(99, Math.floor((combined / total) * 100)))
+          if (lastTime && now - lastTime > 200) {
+            state.speed = state.speed ? state.speed * 0.75 + combined * 1000 / (now - lastTime) * 0.25 : combined * 1000 / (now - lastTime)
+          }
+          lastTime = now
+        }
+        const runPart = async (partFiles, partName, progress) => {
+          await run(
+            ffmpeg,
+            [
+              '-hide_banner',
+              '-nostdin',
+              '-y',
+              '-loglevel',
+              'warning',
+              '-xerror',
+              '-progress',
+              'pipe:1',
+              '-nostats',
+              ...transcode(partFiles, p, p.codec, p.gpuScale, true, false),
+              '-map_chapters',
+              '-1',
+              partName,
+            ],
+            { cwd, signal, log, progress, timeout: 24 * 3600000 },
+          )
+        }
+        // Both NVENC sessions share the GPU and run concurrently on separate queues.
+        await Promise.all([
+          runPart(groupA, 'part-A.' + p.format, makeProgress(partADone, partBDone)),
+          runPart(groupB, 'part-B.' + p.format, makeProgress(partBDone, partADone)),
+        ])
+        // Lossless concat of the two part files (identical codec/params guaranteed).
+        state.stage = '合并并行片段'
+        await writeFile(
+          path.join(cwd, 'parts-list.txt'),
+          ["file 'part-A." + p.format + "'", "file 'part-B." + p.format + "'"].join('\n'),
+        )
+        await run(
+          ffmpeg,
+          [
+            '-hide_banner',
+            '-nostdin',
+            '-y',
+            '-loglevel',
+            'warning',
+            ...concatInput,
+            '-map',
+            '0:v',
+            ...(p.hasAudio ? ['-map', '0:a?'] : []),
+            '-c',
+            'copy',
+            output,
+          ],
+          { cwd, signal, log, timeout: 600000 },
+        )
+        ok = true
+        state.acceleration = 'NVENC 并行编码 · ' + p.nvPreset.toUpperCase()
+        log('并行编码完成\n')
+      } catch (err) {
+        signal.throwIfAborted()
+        log('并行编码失败：' + err.message + '，切回单进程模式\n')
+        state.acceleration = p.acceleration + ' · 单进程回退'
+      }
+    }
+
+    // ---------------------------------------------------------------
+    // Single-process downgrade chain (fallback + direct copy path).
+    // ---------------------------------------------------------------
+    if (!ok && (p.copy || p.copyAudio)) {
       await writeFile(
         path.join(cwd, 'list.txt'),
         files
@@ -163,8 +279,7 @@ export async function execute(job, files, dir) {
           .join('\n'),
       )
     }
-    let ok = false
-    if (p.cuda || p.copyAudio) {
+    if (!ok && (p.cuda || p.copyAudio)) {
       try {
         await encode(p.codec, p.gpuScale, p.cuda, p.copyAudio)
         ok = true
@@ -195,6 +310,10 @@ export async function execute(job, files, dir) {
         await encode('CPU', false)
       }
     }
+
+    // ---------------------------------------------------------------
+    // Verification and finalization.
+    // ---------------------------------------------------------------
     state.stage = '校验输出文件'
     const info = (await probe(output, opts)).info
     if (

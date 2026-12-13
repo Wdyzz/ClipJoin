@@ -14,13 +14,23 @@ import {
   Clock3,
   HardDrive,
   Upload,
+  Pencil,
+  Check,
 } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
 import { api, bytes, clock, collator, extensions, upload, type Clip, type Config } from './api'
 
-const props = defineProps<{ config?: Config; locked: boolean }>()
+const props = defineProps<{
+  config?: Config
+  locked: boolean
+  audioIndexes?: Record<string, number>
+}>()
 const clips = defineModel<Clip[]>({ required: true })
 const busy = defineModel<boolean>('busy', { required: true })
+const emit = defineEmits<{
+  limits: [value: Config['limits']]
+  'update:audioIndexes': [value: Record<string, number>]
+}>()
 const fileInput = ref<HTMLInputElement>()
 const folderInput = ref<HTMLInputElement>()
 const manual = ref(false)
@@ -38,7 +48,6 @@ const percent = ref(0)
 const disabled = computed(() => busy.value || props.locked || !props.config)
 const total = computed(() => clips.value.reduce((s, f) => s + f.size, 0))
 const duration = computed(() => clips.value.reduce((s, f) => s + f.duration, 0))
-const emit = defineEmits<{ limits: [value: Config['limits']] }>()
 const limits = computed(() => props.config?.limits)
 const stale = ref(false)
 let revision = 0
@@ -224,6 +233,33 @@ function move(index: number, step: number) {
   clips.value.splice(index + step, 0, ...clips.value.splice(index, 1))
   manual.value = true
 }
+const editing = ref<string | null>(null)
+const editValue = ref('')
+async function startEdit(c: Clip) {
+  if (disabled.value) return
+  editing.value = c.id
+  editValue.value = c.name.replace(/\.[^.]+$/, '')
+}
+async function commitEdit(c: Clip) {
+  if (editing.value !== c.id) return
+  const raw = editValue.value.trim()
+  editing.value = null
+  if (!raw || raw === c.name.replace(/\.[^.]+$/, '')) return
+  try {
+    const updated = await api<Clip>('files/' + c.id, { name: raw }, 'PATCH')
+    const idx = clips.value.findIndex((x) => x.id === c.id)
+    if (idx >= 0) clips.value[idx] = updated
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+function cancelEdit() {
+  editing.value = null
+}
+async function removeByIds(ids: string[]) {
+  if (!ids.length) return
+  await remove(clips.value.filter((c) => ids.includes(c.id)))
+}
 </script>
 <template>
   <section class="card library">
@@ -302,9 +338,10 @@ function move(index: number, step: number) {
         <span>{{ pending }}</span><el-progress :percentage="percent" />
       </div>
       <div v-if="clips.length" class="clip-table">
-        <div class="row cols">
+              <div class="row cols">
           <span></span><span>序号</span><span>文件名</span><span>格式</span><span>分辨率</span
-          ><span>时长</span><span>大小</span><span></span>
+          ><span>时长</span><span>大小</span><span v-if="clips.some(c => (c.audios?.length || 0) > 1)">音轨</span
+          ><span></span>
         </div>
         <Draggable
           v-model="clips"
@@ -336,11 +373,53 @@ function move(index: number, step: number) {
                   decoding="async"
                   fetchpriority="low"
                   @error="c.thumbnail = false"
-                /><Film v-else /><span :title="c.name">{{ c.name }}</span>
+                /><Film v-else />
+                <template v-if="editing === c.id">
+                  <input
+                    class="rename-input"
+                    ref="el"
+                    v-model="editValue"
+                    maxlength="180"
+                    @blur="commitEdit(c)"
+                    @keyup.enter.prevent="commitEdit(c)"
+                    @keyup.escape="cancelEdit"
+                    @keydown.stop
+                  />
+                  <button class="mini check" @click="commitEdit(c)" title="确定">
+                    <Check />
+                  </button>
+                </template>
+                <template v-else>
+                  <span :title="c.name">{{ c.name }}</span>
+                  <button class="mini" :disabled="disabled" @click.stop="startEdit(c)" title="重命名">
+                    <Pencil />
+                  </button>
+                </template>
               </div>
               <span>{{ c.format }}</span><span>{{ c.width }}×{{ c.height }}</span
               ><span>{{ clock(c.duration) }}</span
               ><span>{{ bytes(c.size) }}</span>
+              <select
+                v-if="(c.audios?.length || 0) > 1"
+                class="audio-select"
+                :disabled="disabled"
+                :value="props.audioIndexes?.[c.id] ?? 0"
+                @change="
+                  (e: Event) => {
+                    const v = Number((e.target as HTMLSelectElement).value)
+                    const next = { ...(props.audioIndexes || {}) }
+                    if (v === 0) delete next[c.id]
+                    else next[c.id] = v
+                    emit('update:audioIndexes', next)
+                  }
+                "
+              >
+                <option
+                  v-for="(t, i) in c.audios"
+                  :key="t.index"
+                  :value="i"
+                >{{ (t.language || t.codec) + ' · ' + t.channels + 'ch' }}</option>
+              </select>
               <button
                 class="danger"
                 :disabled="disabled"

@@ -116,6 +116,10 @@ export function plan(files, options, devices) {
   const useGPU = !copy && codec === device?.engine
   const hasAudio = files.some((f) => f.a)
   const fps = Math.max(...files.map((f) => f.info.fps))
+  // Parallel NVENC encoding when the GPU is busy, not when CPU scaling is required.
+  // Only split for NVENC; other hardware encoders have different concurrency limits.
+  const parallel =
+    !copy && codec === 'NVENC' && useGPU && files.length >= 4 && Number.isFinite(fps) && fps <= 60
   check(copy || (fps >= 1 && fps <= 240), '转码支持 1 至 240 fps')
   const needsRate = files.some(
     (f) => f.v.avg_frame_rate !== f.v.r_frame_rate || Math.abs(f.info.fps - fps) > 1e-6,
@@ -169,6 +173,7 @@ export function plan(files, options, devices) {
     codec,
     nvPreset: codec === 'NVENC' ? nvPreset : undefined,
     cuda,
+    parallel,
     decode: copy ? undefined : cuda ? 'gpu' : 'cpu',
     copyAudio,
     encoder: copy ? first.info.codec : encoders[codec][0],

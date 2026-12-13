@@ -3,10 +3,16 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
-export const root = fileURLToPath(new URL('../', import.meta.url))
+const root = fileURLToPath(new URL('../', import.meta.url))
+export { root }
+
+// Look for ffmpeg/ffprobe in this order: FFMPEG_PATH env → <root>/tools → PATH.
 function binary(name) {
-  const local = path.join(root, 'tools', name + (process.platform === 'win32' ? '.exe' : ''))
-  return process.env[name.toUpperCase() + '_PATH'] || (existsSync(local) ? local : name)
+  const exe = name + (process.platform === 'win32' ? '.exe' : '')
+  if (process.env[name.toUpperCase() + '_PATH']) return process.env[name.toUpperCase() + '_PATH']
+  const local = path.join(root, 'tools', exe)
+  if (existsSync(local)) return local
+  return exe
 }
 export const ffmpeg = binary('ffmpeg')
 export const ffprobe = binary('ffprobe')
@@ -87,7 +93,23 @@ export async function probe(file, opts) {
     ),
   )
   const v = data.streams.find((s) => s.codec_type === 'video' && !s.disposition.attached_pic)
-  const a = data.streams.find((s) => s.codec_type === 'audio')
+  const audios = data.streams
+    .filter((s) => s.codec_type === 'audio')
+    .map((s) => ({
+      index: s.index,
+      codec_name: s.codec_name,
+      channels: s.channels,
+      channel_layout: s.channel_layout,
+      sample_rate: s.sample_rate, // keep original string like upstream a
+      duration: Number(s.duration || 0),
+      language: s.tags?.language || (s.tags?.title ? String(s.tags.title).slice(0, 20) : ''),
+      extradata_hash: s.extradata_hash,
+      sample_fmt: s.sample_fmt,
+      profile: s.profile,
+      time_base: s.time_base,
+      start_time: s.start_time,
+    }))
+  const defaultAudio = audios[0]
   const duration = Number(v?.duration || data.format.duration)
   if (
     !v?.width ||
@@ -108,7 +130,8 @@ export async function probe(file, opts) {
   const sar = ratio(v.sample_aspect_ratio) || 1
   return {
     v,
-    a,
+    a: defaultAudio,
+    audios,
     rotation,
     aspect: (width / height) * (turn ? 1 / sar : sar),
     layout: data.streams.map((s) => s.codec_type + ':' + s.codec_name).join(','),
@@ -118,7 +141,8 @@ export async function probe(file, opts) {
       duration,
       size: Number(data.format.size),
       codec: v.codec_name,
-      audio: a?.codec_name,
+      audio: defaultAudio?.codec_name,
+      audios: audios.length,
       fps: ratio(v.avg_frame_rate) || ratio(v.r_frame_rate) || 30,
     },
   }

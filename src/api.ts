@@ -1,3 +1,10 @@
+export type AudioTrack = {
+  index: number
+  codec: string
+  channels: number
+  language: string
+  duration: number
+}
 export type Clip = {
   id: string
   name: string
@@ -7,6 +14,8 @@ export type Clip = {
   duration: number
   size: number
   codec: string
+  audio?: string
+  audios: AudioTrack[]
   thumbnail: boolean
 }
 export type Config = {
@@ -39,6 +48,7 @@ export type Plan = {
   nvPreset?: 'p2' | 'p4' | 'p6'
   codec: string
   cuda: boolean
+  parallel: boolean
   decode?: 'gpu' | 'cpu'
   copyAudio: boolean
   gpuScale: boolean
