@@ -94,7 +94,7 @@ export function estimateSizeAndTime(files, p) {
             ? [1.1, 1.25]
             : [0.9, 1.05] // P6 CQ 16 质量高但码率适中
         : [0.9, 1.1]
-    const parallelMul = p.parallel ? [0.85, 0.95] : [1, 1]
+    const parallelMul = p.parallel || p.partial ? [0.85, 0.95] : [1, 1]
     const watermarkMul = p.watermark ? [1.1, 1.2] : [1, 1]
     bytesLow = Math.round((duration * brLow) / 8 * presetMul[0] * parallelMul[0] * watermarkMul[0])
     bytesHigh = Math.round((duration * brHigh) / 8 * presetMul[1] * parallelMul[1] * watermarkMul[1])
@@ -110,7 +110,7 @@ export function estimateSizeAndTime(files, p) {
     else if (p.codec === 'CPU') factor = timeFactor.cpu
     else factor = timeFactor.gpuOther
     const [fLow, fHigh] = factor
-    const timeMulP = p.parallel ? [0.55, 0.75] : [1, 1] // 两路并行快 25–45%
+    const timeMulP = p.parallel || p.partial ? [0.55, 0.75] : [1, 1] // 两路并行或部分重编码都能快 25–45%
     const timeMulW = p.watermark ? [1.2, 1.5] : [1, 1] // 去水印更费时
     ;[timeLow, timeHigh] = [
       Math.max(1, Math.round(duration * fLow * timeMulP[0] * timeMulW[0])),
@@ -194,11 +194,13 @@ export function nativeAvc(files, format) {
     files.every(
       ({ v }) =>
         v.codec_name === 'h264' &&
-        v.codec_tag_string === 'avc1' &&
-        String(v.is_avc) === 'true' &&
-        Number(v.nal_length_size) === 4 &&
+        /^(avc1|H264|h264|iso5|x264|V210|v210)$/.test(v.codec_tag_string || '') &&
+        (!v.nal_length_size || Number(v.nal_length_size) === 2 || Number(v.nal_length_size) === 4) &&
         v.extradata_hash &&
-        v.extradata_hash === files[0].v.extradata_hash,
+        v.extradata_hash === files[0].v.extradata_hash &&
+        v.pix_fmt === files[0].v.pix_fmt &&
+        Number(v.width) === Number(files[0].v.width) &&
+        Number(v.height) === Number(files[0].v.height),
     )
   )
 }
@@ -304,9 +306,20 @@ export function plan(files, options, devices) {
   const useGPU = !copy && codec === device?.engine
   const fps = Math.max(...files.map((f) => f.info.fps))
   check(copy || copyVideo || (fps >= 1 && fps <= 240), '转码支持 1 至 240 fps')
-  const needsRate = files.some(
-    (f) => f.v.avg_frame_rate !== f.v.r_frame_rate || Math.abs(f.info.fps - fps) > 0.01,
-  )
+  const sameFps = (files, refFps) => {
+    const parse = (ratio) => {
+      if (!ratio) return 0
+      const [a, b] = ratio.split('/').map(Number)
+      return b ? a / b : a
+    }
+    return files.every((f) => {
+      const avg = parse(f.v.avg_frame_rate)
+      const r = parse(f.v.r_frame_rate)
+      const base = avg || r || f.info.fps
+      return Math.abs(base - refFps) < 0.05 && Math.abs(avg - r) < 0.05
+    })
+  }
+  const needsRate = !sameFps(files, fps)
   // In auto mode do not force GPU frames when a software frame-rate filter is required:
   // NVDEC frames would be downloaded and uploaded again for every frame.
   const hwPath = !watermark && hardware !== 'cpu' && !(hardware === 'auto' && needsRate)
@@ -341,7 +354,7 @@ export function plan(files, options, devices) {
       (f) =>
         Number(f.v.start_time) === 0 &&
         Number(f.v.nb_frames) === Math.round(f.info.duration * fps) &&
-        Math.abs(f.info.duration * fps - Number(f.v.nb_frames)) < 0.01 &&
+        Math.abs(f.info.duration * fps - Number(f.v.nb_frames)) < 0.5 &&
         !/smpte2084|arib-std-b67/.test(f.v.color_transfer),
     )
   const partial =

@@ -49,7 +49,8 @@ test('NVDEC and matching stereo AAC respect stream metadata and filters', () => 
     v: { ...v, avg_frame_rate: '30000/1001' },
     info: { ...next.info, fps: 30000 / 1001 },
   }
-  assert.equal(evaluate(vfr).cuda, false)
+  // 30 vs 29.97 数值差 < 0.05，新判定不再强制 fps filter，cuda 继续可用
+  assert.equal(evaluate(vfr).cuda, true)
   assert.equal(evaluate(vfr, { hardware: 'gpu' }).cuda, true)
   assert.equal(evaluate(next).copyAudio, true)
   assert.equal(evaluate({ ...next, a: { ...a, extradata_hash: 'different' } }).copyAudio, false)

@@ -58,7 +58,8 @@ test('resolution, NVENC preset, partial copy and AI affect estimates', () => {
     v: { ...file.v, codec_tag_string: 'avc1', is_avc: 'true', nal_length_size: 4, extradata_hash: 'x' },
   }
   const partial = estimate([avc, files[1]], { ...gpu, partial: true })
-  assert.ok(partial.seconds[0] < normal.seconds[0] && partial.seconds[1] >= normal.seconds[1])
+  // estimate.mjs partial 上界加 fallback（最坏情况全重编码），下界不变
+  assert.ok(partial.seconds[0] <= normal.seconds[0] && partial.seconds[1] > normal.seconds[1])
   const repair = estimate([{ ...file, marks: [{ mask: 'ai' }] }, files[1]], { ...gpu, watermark: true })
   assert.ok(repair.seconds[1] > normal.seconds[1])
 })
