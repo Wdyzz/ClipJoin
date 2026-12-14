@@ -1,5 +1,130 @@
 import { encoders } from './media.mjs'
 
+// 经验目标码率 (Mbps)：从分辨率和编码路径反推预估输出大小。
+// CQ 16 在 NVENC P6 下大致落在这个区间里，CPU / VP9 各自有偏移。
+const bitrateMbsp = {
+  // height → [low, high]
+  nvenc: {
+    2160: [16, 36],
+    1440: [9, 20],
+    1080: [5, 12],
+    720: [2.5, 6],
+    default: [1.5, 4],
+  },
+  cpu: {
+    2160: [12, 28],
+    1440: [7, 16],
+    1080: [4, 10],
+    720: [2, 5],
+    default: [1.2, 3.5],
+  },
+  vp9: {
+    2160: [10, 24],
+    1440: [6, 14],
+    1080: [3.5, 9],
+    720: [1.8, 4.5],
+    default: [1, 3],
+  },
+  qsv: { 2160: [12, 28], 1440: [7, 16], 1080: [4, 10], 720: [2, 5], default: [1.2, 3.5] },
+  amf: { 2160: [12, 28], 1440: [7, 16], 1080: [4, 10], 720: [2, 5], default: [1.2, 3.5] },
+  videotoolbox: { 2160: [10, 24], 1440: [6, 14], 1080: [3.5, 9], 720: [1.8, 4.5], default: [1, 3] },
+}
+
+function tier(height) {
+  return Object.keys(bitrateMbsp.nvenc)
+    .map(Number)
+    .sort((a, b) => a - b)
+    .find((t) => height >= t)
+}
+
+function chooseTier(height, table) {
+  const match = tier(height)
+  return table[match] || table.default
+}
+
+// 编码耗时因子：总秒数 × 这个 ≈ 预估耗时（秒）。经验值，NVENC / VP9 / CPU 差异很大。
+const timeFactor = {
+  nvenc: {
+    p2: [0.15, 0.3],
+    p4: [0.25, 0.45],
+    p6: [0.35, 0.6],
+  },
+  vp9: [1.5, 3.5],
+  cpu: [0.8, 1.8],
+  gpuOther: [0.35, 0.9], // QSV / AMF / VideoToolbox
+  copy: [0.05, 0.2],      // 无损 concat
+  copyVideo: [0.1, 0.3],  // 视频直拷 + 音频 AAC
+}
+
+export function estimateSizeAndTime(files, p) {
+  if (p.blocked) return
+  const totalInput = files.reduce((s, f) => s + Number(f.size || f.info?.size || 0), 0)
+  const duration = p.duration
+  let bytesLow, bytesHigh, timeLow, timeHigh
+
+  if (p.copy) {
+    bytesLow = Math.round(totalInput * 0.97)
+    bytesHigh = Math.round(totalInput * 1.03)
+    ;[timeLow, timeHigh] = timeFactor.copy
+  } else if (p.copyVideo) {
+    // 视频不重编码，输出 ≈ 输入大小；只替换了容器和可能的音频轨
+    bytesLow = Math.round(totalInput * 0.98)
+    bytesHigh = Math.round(totalInput * 1.02)
+    ;[timeLow, timeHigh] = timeFactor.copyVideo
+    if (p.copyAudio) {
+      // 音频也直拷，纯 mux
+      ;[timeLow, timeHigh] = [timeLow * 0.6, timeHigh * 0.6]
+    }
+  } else {
+    const table =
+      p.codec === 'NVENC'
+        ? bitrateMbsp.nvenc
+        : p.codec === 'VP9'
+          ? bitrateMbsp.vp9
+          : p.codec === 'CPU'
+            ? bitrateMbsp.cpu
+            : bitrateMbsp[p.codec.toLowerCase()] || bitrateMbsp.qsv
+    const [brLow, brHigh] = chooseTier(p.height || 1080, table)
+    // preset / partial / parallel 微调
+    const presetMul =
+      p.codec === 'NVENC'
+        ? p.nvPreset === 'p2'
+          ? [1.2, 1.4] // P2 更激进，码率可能更高
+          : p.nvPreset === 'p4'
+            ? [1.1, 1.25]
+            : [0.9, 1.05] // P6 CQ 16 质量高但码率适中
+        : [0.9, 1.1]
+    const parallelMul = p.parallel ? [0.85, 0.95] : [1, 1]
+    const watermarkMul = p.watermark ? [1.1, 1.2] : [1, 1]
+    bytesLow = Math.round((duration * brLow) / 8 * presetMul[0] * parallelMul[0] * watermarkMul[0])
+    bytesHigh = Math.round((duration * brHigh) / 8 * presetMul[1] * parallelMul[1] * watermarkMul[1])
+    if (p.copyAudio) {
+      bytesLow = Math.round(bytesLow * 0.98)
+      bytesHigh = Math.round(bytesHigh * 0.98)
+    }
+
+    // 耗时
+    let factor
+    if (p.codec === 'NVENC') factor = timeFactor.nvenc[p.nvPreset] || timeFactor.nvenc.p6
+    else if (p.codec === 'VP9') factor = timeFactor.vp9
+    else if (p.codec === 'CPU') factor = timeFactor.cpu
+    else factor = timeFactor.gpuOther
+    const [fLow, fHigh] = factor
+    const timeMulP = p.parallel ? [0.55, 0.75] : [1, 1] // 两路并行快 25–45%
+    const timeMulW = p.watermark ? [1.2, 1.5] : [1, 1] // 去水印更费时
+    ;[timeLow, timeHigh] = [
+      Math.max(1, Math.round(duration * fLow * timeMulP[0] * timeMulW[0])),
+      Math.max(1, Math.round(duration * fHigh * timeMulP[1] * timeMulW[1])),
+    ]
+  }
+
+  return {
+    seconds: [timeLow, timeHigh],
+    bytes: [bytesLow, bytesHigh],
+    samples: 0,
+  }
+}
+
 const containers = {
   mp4: [
     ['h264', 'hevc', 'av1', 'mpeg4', 'vp9'],
@@ -103,10 +228,20 @@ export function plan(files, options, devices) {
   if (trimmed) reasons.push('已精确裁剪，需同步处理画面和音频')
   if (mode === 'encode') reasons.push('已选择统一编码')
   if (resolution !== 'auto') reasons.push('已指定输出分辨率')
-  if (files.some((f) => f.info.width !== first.info.width || f.info.height !== first.info.height))
-    reasons.push('分辨率不一致')
-  if (!sameVideo(files) || files.some((f) => f.v.index !== first.v.index))
-    reasons.push('视频编码或帧参数不同')
+  // 差异收集：把出现过的不同值列出来，让用户一眼看到哪部分不匹配。
+  const collect = (key) => Array.from(new Set(files.map((f) => key(f)))).filter((v) => v != null && v !== '')
+  const resList = collect((f) => f.info.width + '×' + f.info.height)
+  if (resList.length > 1) reasons.push('分辨率不一致（' + resList.join('、') + '）')
+  const videoCodecs = collect((f) => f.v?.codec_name?.toUpperCase())
+  const pixFmts = collect((f) => f.v?.pix_fmt)
+  const vidMismatch = !sameVideo(files) || files.some((f) => f.v.index !== first.v.index)
+  if (vidMismatch) {
+    const bits = []
+    if (videoCodecs.length > 1) bits.push('编码 ' + videoCodecs.join(' / '))
+    if (pixFmts.length > 1) bits.push('像素格式 ' + pixFmts.join(' / '))
+    bits.push('帧参数不统一')
+    reasons.push('视频 ' + bits.join('，'))
+  }
   const [video, audio] = containers[format]
   const videoCompatible = !reasons.length && video.includes(first.v.codec_name)
   // Some MP4s omit the stereo label even when their AAC AudioSpecificConfig is identical.
@@ -126,7 +261,14 @@ export function plan(files, options, devices) {
     'index codec_name profile sample_fmt time_base sample_rate channels extradata_hash' +
       (stereoAAC ? '' : ' channel_layout'),
   )
-  if (audioMismatch || files.some((f) => f.layout !== first.layout)) reasons.push('音频或轨道结构不同')
+  if (audioMismatch || files.some((f) => f.layout !== first.layout)) {
+    const audioCodecs = collect((f) => f.a?.codec_name?.toUpperCase())
+    const chans = collect((f) => (f.a?.channels ? f.a.channels + 'ch' : null))
+    const bits = []
+    if (audioCodecs.length > 1) bits.push('编码 ' + audioCodecs.join(' / '))
+    if (chans.length > 1) bits.push('声道 ' + chans.join(' / '))
+    reasons.push((bits.length ? '音频 ' + bits.join('，') : '音频或轨道结构不同'))
+  }
   if (files.some((f) => !video.includes(f.v.codec_name) || (f.a && !audio.includes(f.a.codec_name))))
     reasons.push(format.toUpperCase() + ' 与源编码不兼容或未验证')
   const copy = !reasons.length
@@ -163,7 +305,7 @@ export function plan(files, options, devices) {
   const fps = Math.max(...files.map((f) => f.info.fps))
   check(copy || copyVideo || (fps >= 1 && fps <= 240), '转码支持 1 至 240 fps')
   const needsRate = files.some(
-    (f) => f.v.avg_frame_rate !== f.v.r_frame_rate || Math.abs(f.info.fps - fps) > 1e-6,
+    (f) => f.v.avg_frame_rate !== f.v.r_frame_rate || Math.abs(f.info.fps - fps) > 0.01,
   )
   // In auto mode do not force GPU frames when a software frame-rate filter is required:
   // NVDEC frames would be downloaded and uploaded again for every frame.
@@ -228,9 +370,8 @@ export function plan(files, options, devices) {
         f.layout === first.layout &&
         Number(f.a.start_time) === 0 &&
         Number(f.v.start_time) === 0 &&
-        Math.abs(Number(f.a.duration) - f.info.duration) < 0.03 &&
-        Math.abs(f.info.fps - fps) < 0.00001 &&
-        f.v.r_frame_rate === f.v.avg_frame_rate,
+        Math.abs(Number(f.a.duration) - f.info.duration) < 0.2 &&
+        Math.abs(f.info.fps - fps) < 0.01,
     )
   return {
     format,
@@ -252,6 +393,19 @@ export function plan(files, options, devices) {
     copyVideo,
     decode: copy || copyVideo ? undefined : cuda ? 'gpu' : 'cpu',
     copyAudio,
+    estimate: estimateSizeAndTime(files, {
+      blocked,
+      copy,
+      copyVideo,
+      copyAudio,
+      codec,
+      nvPreset,
+      parallel,
+      partial,
+      watermark,
+      height,
+      duration,
+    }),
     encoder: copy || copyVideo ? first.info.codec : encoders[codec][0],
     acceleration: copyVideo
       ? '视频原画直出 · 仅转码音频'
@@ -268,15 +422,26 @@ export function plan(files, options, devices) {
       device.scale &&
       files.some((f) => f.info.width !== width || f.info.height !== height)
     ),
-    warning:
-      !copy &&
-      !copyVideo &&
-      files.some(
-        (f) =>
-          /smpte2084|arib-std-b67/.test(f.v.color_transfer) ||
-          !['yuv420p', 'nv12', 'yuvj420p'].includes(f.v.pix_fmt),
+    warning: (() => {
+      if (copy || copyVideo) return ''
+      const flagged = files
+        .map((f, i) => ({ i, transfer: f.v?.color_transfer || '', pix: f.v?.pix_fmt || '' }))
+        .filter(
+          (p) =>
+            /smpte2084|arib-std-b67/.test(p.transfer) ||
+            !['yuv420p', 'nv12', 'yuvj420p'].includes(p.pix),
+        )
+      if (!flagged.length) return ''
+      const list = flagged.map((p) => '第' + (p.i + 1) + '段').join('、')
+      const uniquePix = Array.from(new Set(flagged.map((p) => p.pix))).join(' / ')
+      const hasHDR = flagged.some((p) => /smpte2084|arib-std-b67/.test(p.transfer))
+      return (
+        list +
+        ' 可能有损：' +
+        uniquePix +
+        (hasHDR ? ' 包含 HDR 色彩标签，' : ' 像素格式将转成 8bit yuv420p，') +
+        '请确认是否接受。'
       )
-        ? '将转换为 8 位 4:2:0，HDR 或透明度可能丢失'
-        : '',
+    })(),
   }
 }
