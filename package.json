@@ -38,6 +38,7 @@
     "concurrently": "^9.2.0",
     "electron": "45.7.0",
     "electron-builder": "26.18.0",
+    "js-yaml": "4.3.3",
     "playwright-core": "^1.55.0",
     "prettier": "^3.10.2",
     "typescript": "~5.9.2",

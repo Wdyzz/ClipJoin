@@ -1,8 +1,8 @@
-# ClipJoin 视频合并与智能剪辑 v2.0.1
+# ClipJoin 视频合并与智能剪辑
 
 ## Windows 桌面版
 
-运行 `release/ClipJoin-Setup-2.0.1-x64.exe` 安装，或在本机已构建的项目中双击 `start-desktop.cmd`。如需直接运行请保留整个 `release/win-unpacked` 目录。桌面版内置 Node 运行时、FFmpeg 和 FFprobe。原有 `start.cmd` 仍打开网页版。
+从 [GitHub 最新正式版](https://github.com/Wdyzz/ClipJoin/releases/latest) 下载安装程序，或在本机已构建的项目中双击 `start-desktop.cmd`。如需直接运行请保留整个 `release/win-unpacked` 目录。桌面版内置 Node 运行时、FFmpeg 和 FFprobe。原有 `start.cmd` 仍打开网页版。
 
 桌面版只监听本机 32867 端口，通过窗口凭证访问。偏好和默认缓存保存在 Electron 用户数据目录，独立于浏览器会话。网页局域网扫码分享入口在桌面版停用。退出会丢失当前素材列表和编辑状态，先保存需要的成品。正在上传、分析、合并或下载时请等待完成或取消。
 
@@ -35,7 +35,28 @@ npm.cmd run test:desktop
 
 构建命令仅生成本地文件。桌面发行版在启动和每隔 6 小时向 [GitHub Releases](https://github.com/Wdyzz/ClipJoin/releases) 检查正式版。新版本后台下载、校验 SHA-512，用户确认后再重启安装。也可以从「桌面版」手动检查。网络不可用或缺少正式发布时仍可本地编辑。
 
-后续发布时同步更新 package.json、package-lock.json 与 server/index.mjs 的版本。按 [electron-builder 更新说明](https://www.electron.build/v26/docs/features/auto-update/) 构建并在同一正式 Release 下保留原文件名上传安装程序、对应的 .blockmap 和 latest.yml，标签用 v 加版本号。公开发布前配置 Windows 代码签名，保留第三方许可并准备所分发 FFmpeg 构建的对应源码。校验值不能代替发布者签名。
+### GitHub Actions 自动发布
+
+[Windows CI and release](https://github.com/Wdyzz/ClipJoin/actions/workflows/windows.yml) 使用 GitHub 托管的 Windows 环境和锁定的 FFmpeg 8.1 压缩包，构建时核对 SHA-256。无需把本机 tools、视频缓存、安装包或个人访问令牌提交到仓库。
+
+- 推送到 `main` 会运行测试和前端构建。
+- 在 Actions 页面选择 **Run workflow** 可完整试打包。通过后可从该次运行下载保留 3 天的 `windows-x64` 构建产物。手动运行不会发布更新。
+- 正式发布时，先将功能提交到 `main`，确认工作区干净并同步远端。以下命令会创建下一个补丁版本、提交版本号并推送分支及本次标签。需要次版本时把 `patch` 改为 `minor`。
+
+```powershell
+git switch main
+git pull --ff-only
+npm.cmd version patch
+# 确认以上命令成功，再推送
+$tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
+git push --atomic origin main "refs/tags/$tag"
+```
+
+仅推送与 package.json 和锁文件一致的 `v主版本.次版本.补丁号` 标签才会触发正式发布。后端直接读取 package.json。流程在打包后验证更新清单、安装包 SHA-512 与差分文件覆盖长度，再启动桌面版测试分析、合并与缓存切换。无 NVIDIA 设备时会跳过对应硬件测试。
+
+发布任务只接受主分支已有且高于当前正式版的版本。上传到草稿的三个文件经 GitHub 返回的 SHA-256 校验后才会公开。构建失败可修复后使用新版本号。若上传中断留下草稿，请先检查该草稿和 Actions 日志，再决定是否移除未发布的草稿并重跑。请保留历史正式版的安装包及差分文件。
+
+目前安装包未进行 Windows 代码签名，系统可能提示未知发布者。校验值不能代替发布者签名。更换 FFmpeg 版本时请同步更新工作流中的下载地址、校验值及 [第三方许可与源码信息](desktop/licenses/FFmpeg.txt)。
 
 ClipJoin 在本机批量合并视频、剪辑片段、识别重复片头片尾，并支持固定和动态水印修复。前端使用 Vue 3 + TypeScript，后端使用 Node.js + Express，调用 FFprobe 和 FFmpeg。去水印另需 Python、OpenCV 和 NumPy。本机极速导入只读原片，浏览器上传会向运行服务的电脑发送副本。
 

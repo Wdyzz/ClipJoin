@@ -1,4 +1,5 @@
 import { cacheRoutes } from './cache.mjs'
+import pkg from '../package.json' with { type: 'json' }
 import { segments } from './timeline.mjs'
 import { previewRoutes } from './preview.mjs'
 import { localInputs, pick, selectedPath, videoExtension, validateSource } from './desktop.mjs'
@@ -33,7 +34,7 @@ const host = process.env.HOST || '127.0.0.1'
 const autoOpen = process.platform === 'win32' && process.argv.includes('--open')
 // Bump this whenever the on-disk layout changes; old instances must not be reused.
 const storage = 'cache-v1'
-const version = '2.0.1'
+const version = pkg.version
 // Leave a previous instance and its in-memory downloads intact during a local upgrade.
 async function launcherPort() {
   if (!autoOpen || host !== '127.0.0.1' || process.env.PORT || process.env.DATA_DIR) return 3000
