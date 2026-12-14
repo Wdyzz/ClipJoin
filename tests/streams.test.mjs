@@ -86,7 +86,7 @@ test('audio-only conversion and direct AVC mux preserve the ordered video packet
   assert.deepEqual(await packets(reversed.path), b.concat(r))
 })
 
-test('NVENC P6 uses the ordered part list and stops both workers on cancellation', async (t) => {
+test('NVENC P2 uses the ordered part list and stops both workers on cancellation', async (t) => {
   const devices = await detect()
   if (!devices.some((d) => d.engine === 'NVENC' && d.cuda)) return t.skip('NVENC/CUDA unavailable')
   const { clip, merge } = await setup(t)
@@ -117,7 +117,7 @@ test('NVENC P6 uses the ordered part list and stops both workers on cancellation
   const opts = { engine: 'NVENC', mode: 'encode', chapters:true }
   const job = await merge(files, opts, devices)
   assert.ok(job.state.plan.parallel)
-  assert.match(job.log, /"-preset" "p6" "-rc" "vbr" "-cq" "16"/)
+  assert.match(job.log, /"-preset" "p2" "-rc" "vbr" "-cq" "16"/)
   assert.match(job.log, /"-i" "parts-list.txt"/)
   assert.match(job.log, /拼接点校验通过/)
   assert.doesNotMatch(job.log, /单进程|scale_cuda/)
@@ -158,7 +158,7 @@ test('NVENC P6 uses the ordered part list and stops both workers on cancellation
   assert.doesNotMatch(cancelled.log, /切回单进程/)
 })
 
-test('mixed sizes can reuse AVC packets while splitting the long P6 encode', async (t) => {
+test('mixed sizes can reuse AVC packets while splitting the long P2 encode', async (t) => {
   const devices = await detect()
   if (!devices.some((d) => d.engine === 'NVENC' && d.cuda)) return t.skip('NVENC/CUDA unavailable')
   const { clip, merge } = await setup(t)
@@ -170,7 +170,7 @@ test('mixed sizes can reuse AVC packets while splitting the long P6 encode', asy
     '-c:v',
     'h264_nvenc',
     '-preset',
-    'p6',
+    'p2',
     '-rc',
     'vbr',
     '-cq',

@@ -138,7 +138,7 @@ function applySmartCut(list: SmartCutSuggestion[]) {
   if (target && config.value?.timeline) editorId.value = target
 }
 const busy = ref(false)
-const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p6')
+const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p2')
 const hardware = ref<'auto' | 'gpu' | 'cpu'>(loadedPrefs.hardware || 'auto')
 const legacyLocal = computed(
   () => config.value && config.value.watermark === undefined && location.hostname === '127.0.0.1',
@@ -267,7 +267,7 @@ const eta = computed(() => {
 function reset() {
   chapters.value = false
   destination.value = undefined
-  nvPreset.value = 'p6'
+  nvPreset.value = 'p2'
   hardware.value = 'auto'
   format.value = 'mp4'
   mode.value = engine.value = resolution.value = 'auto'

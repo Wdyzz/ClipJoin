@@ -212,7 +212,7 @@ export function plan(files, options, devices) {
     resolution = 'auto',
     engine = 'auto',
     hardware = 'auto',
-    nvPreset = 'p6',
+    nvPreset = 'p2',
   } = options
   check(['p2', 'p4', 'p6'].includes(nvPreset), '未知 NVENC 预设')
   check(['auto', 'gpu', 'cpu'].includes(hardware), '未知处理方式')
@@ -398,6 +398,7 @@ export function plan(files, options, devices) {
     height,
     hasAudio,
     fps,
+    needsRate,
     duration,
     codec,
     nvPreset: codec === 'NVENC' ? nvPreset : undefined,

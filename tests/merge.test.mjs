@@ -39,7 +39,7 @@ test('NVDEC and matching stereo AAC respect stream metadata and filters', () => 
   }
   const evaluate = (other, opts = {}) => plan([first, other], opts, devices)
   assert.equal(evaluate(next).cuda, true)
-  assert.equal(evaluate(next).nvPreset, 'p6')
+  assert.equal(evaluate(next).nvPreset, 'p2')
   assert.equal(evaluate(next, { nvPreset: 'p2' }).nvPreset, 'p2')
   assert.equal(evaluate(next, { hardware: 'cpu' }).cuda, false)
   assert.equal(evaluate(next, { hardware: 'gpu' }).cuda, true)

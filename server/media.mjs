@@ -152,7 +152,7 @@ export async function probe(file, opts) {
 }
 
 export const encoders = {
-  NVENC: ['h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '16', '-b:v', '0'],
+  NVENC: ['h264_nvenc', '-preset', 'p2', '-rc', 'vbr', '-cq', '16', '-b:v', '0'],
   QSV: ['h264_qsv', '-preset', 'slow', '-global_quality', '16'],
   AMF: ['h264_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', '15', '-qp_p', '17', '-qp_b', '19'],
   VideoToolbox: ['h264_videotoolbox', '-allow_sw', '0', '-q:v', '85'],

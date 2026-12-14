@@ -47,20 +47,20 @@ test('disjoint cuts scale encoded size by kept time even without stream bitrate'
 })
 
 test('resolution, NVENC preset, partial copy and AI affect estimates', () => {
-  const gpu = plan(files, { mode: 'encode' }, [{ engine: 'NVENC' }])
-  const normal = estimate(files, gpu)
-  const fast = estimate(files, { ...gpu, nvPreset: 'p2' })
+  const gpuP6 = plan(files, { mode: 'encode', nvPreset: 'p6' }, [{ engine: 'NVENC' }])
+  const normal = estimate(files, gpuP6)
+  const fast = estimate(files, { ...gpuP6, nvPreset: 'p2' })
   assert.ok(fast.seconds[0] < normal.seconds[0] && fast.bytes[1] > normal.bytes[1])
-  const large = estimate(files, { ...gpu, width: 3840, height: 2160 })
+  const large = estimate(files, { ...gpuP6, width: 3840, height: 2160 })
   assert.ok(large.seconds[0] > normal.seconds[0] && large.bytes[0] > normal.bytes[0])
   const avc = {
     ...file,
     v: { ...file.v, codec_tag_string: 'avc1', is_avc: 'true', nal_length_size: 4, extradata_hash: 'x' },
   }
-  const partial = estimate([avc, files[1]], { ...gpu, partial: true })
+  const partial = estimate([avc, files[1]], { ...gpuP6, partial: true })
   // estimate.mjs partial 上界加 fallback（最坏情况全重编码），下界不变
   assert.ok(partial.seconds[0] <= normal.seconds[0] && partial.seconds[1] > normal.seconds[1])
-  const repair = estimate([{ ...file, marks: [{ mask: 'ai' }] }, files[1]], { ...gpu, watermark: true })
+  const repair = estimate([{ ...file, marks: [{ mask: 'ai' }] }, files[1]], { ...gpuP6, watermark: true })
   assert.ok(repair.seconds[1] > normal.seconds[1])
 })
 

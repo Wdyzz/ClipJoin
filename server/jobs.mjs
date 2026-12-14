@@ -28,8 +28,7 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
     const scale = gpuScale && (sw !== file.info.width || sh !== file.info.height) ? codec : null
     const video = ['setpts=PTS-STARTPTS']
     if (file.trimmed) video.push('trim=duration=' + file.info.duration.toFixed(6))
-    if (file.v.avg_frame_rate !== file.v.r_frame_rate || Math.abs(file.info.fps - fps) > 1e-6)
-      video.push('fps=' + fps.toFixed(6))
+    if (plan.needsRate) video.push('fps=' + fps.toFixed(6))
     if (cuda && (sw !== file.info.width || sh !== file.info.height)) {
       video.push('scale_cuda=' + sw + ':' + sh + ':format=nv12:interp_algo=lanczos:passthrough=0')
     } else if (sw !== file.info.width || sh !== file.info.height) {
@@ -63,7 +62,9 @@ function transcode(files, plan, codec, gpuScale, cuda, copyAudio) {
     '-map',
     '[v]',
     '-c:v',
-    ...encoders[codec].map((value) => (codec === 'NVENC' && value === 'p6' ? plan.nvPreset : value)),
+    ...encoders[codec].map((value) =>
+      codec === 'NVENC' && value === 'p2' ? plan.nvPreset ?? value : value,
+    ),
     '-fps_mode',
     'vfr',
     ...(copyAudio ? ['-map', files.length + ':' + files[0].a.index, '-c:a', 'copy'] : []),
