@@ -368,10 +368,11 @@ export function plan(files, options, devices) {
     ) &&
     files.some((f) => f.info.width !== width || f.info.height !== height)
   // Only copy tightly aligned AAC tracks. Explicit durations anchor each audio join to video.
+  // copyAudio：所有源音频参数完全一致时跳过重编码，走 stream copy。
+  // 去掉 !copyVideo 限制——copyVideo 也能音频直拷（视频直拷 + 音频直拷 = 真正零成本）。
   const copyAudio =
     !trimmed &&
     !copy &&
-    !copyVideo &&
     !blocked &&
     format !== 'webm' &&
     !audioMismatch &&

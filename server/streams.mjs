@@ -75,6 +75,13 @@ export function audioOnly(files, format, videoMap = []) {
 export function direct(files, p, native = true) {
   const video = concatInput('list.txt', native && nativeAvc(files, p.format))
   const map = ['-map', '0:' + files[0].v.index]
-  if (p.copyVideo) return [...video, ...audioOnly(files, p.format, map), '-c:v', 'copy']
+  if (p.copyVideo) {
+    if (p.copyAudio) {
+      // 视频直拷 + 音频也完全一致 → 直接 concat demuxer + 两路 stream copy
+      // 跳过 audioOnly 的 aresample+重编码，真正零成本
+      return [...video, ...map, ...(p.hasAudio ? ['-map', '0:' + files[0].a.index] : []), '-c:v', 'copy', '-c:a', 'copy']
+    }
+    return [...video, ...audioOnly(files, p.format, map), '-c:v', 'copy']
+  }
   return [...video, ...map, ...(p.hasAudio ? ['-map', '0:' + files[0].a.index] : []), '-c', 'copy']
 }
