@@ -177,6 +177,27 @@ export async function startService(shell) {
   const [devices, watermark] = await Promise.all([detect(), watermarkAvailable()])
   const excluded = await Promise.all([cacheRoot, dir].map((folder) => realpath(folder)))
   const destinations = new Map()
+  // prefs 持久化输出目录：进程重启后所有 owner 仍可复用同一保存位置。
+  function persistOutput(dir, token) {
+    prefs.outputDir = dir
+    if (token) prefs.outputToken = token
+    else prefs.outputToken = prefs.outputToken || randomUUID()
+    prefs.outputTouched = Date.now()
+    writeFile(prefsFile, JSON.stringify(prefs)).catch(() => {})
+  }
+  // 启动恢复：如果 prefs 里有有效目录，给新 session 懒加载时用同一个 token 兜底。
+  if (prefs.outputDir && prefs.outputToken) {
+    stat(prefs.outputDir)
+      .then((s) => {
+        if (s.isDirectory())
+          destinations.set('__persisted__', {
+            token: prefs.outputToken,
+            directory: prefs.outputDir,
+            touched: prefs.outputTouched || Date.now(),
+          })
+      })
+      .catch(() => {})
+  }
   const desktop = (req) =>
     process.platform === 'win32' &&
     process.env.CLIPJOIN_NATIVE !== '0' &&
@@ -362,9 +383,19 @@ export async function startService(shell) {
     const latest = [...jobs.values()].findLast((j) => j.owner === req.owner && !j.state.batchId)
     for (const f of clips) f.touched = Date.now()
     if (latest) latest.touched = Date.now()
+    // 懒加载：如果当前 owner 还没选保存位置，但 prefs 里有持久化的，给这 owner 也建一份。
+    const mine = destinations.get(req.owner)
+    let output = null
+    if (mine) output = { token: mine.token, directory: mine.directory }
+    else if (prefs.outputDir && prefs.outputToken) {
+      const entry = { token: prefs.outputToken, directory: prefs.outputDir, touched: Date.now() }
+      destinations.set(req.owner, entry)
+      output = { token: entry.token, directory: entry.directory }
+    }
     res.json({
       clips: clips.map((f) => f.info),
       job: latest && statusOf(latest),
+      output,
     })
   })
   async function finishImport(f, name) {
@@ -397,7 +428,20 @@ export async function startService(shell) {
     check((await stat(directory)).isDirectory(), '请选择文件夹')
     const token = randomUUID()
     destinations.set(req.owner, { token, directory, touched: Date.now() })
+    persistOutput(directory, token)
     res.json({ token, directory })
+  })
+  // 清除当前 owner 的保存位置，并从 prefs 中持久化移除。下次 connect 不会再恢复。
+  app.delete('/api/local/output', (req, res) => {
+    destinations.delete(req.owner)
+    if (destinations.size === 0) destinations.delete('__persisted__')
+    if (prefs.outputDir) {
+      prefs.outputDir = ''
+      prefs.outputToken = ''
+      prefs.outputTouched = 0
+      writeFile(prefsFile, JSON.stringify(prefs)).catch(() => {})
+    }
+    res.sendStatus(204)
   })
   app.post('/api/local/import', async (req, res) => {
     const signal = nativeRequest(req, res)

@@ -179,6 +179,10 @@ async function chooseOutput() {
     choosing.value = false
   }
 }
+async function clearOutput() {
+  destination.value = undefined
+  await api('local/output', undefined, 'DELETE').catch(() => {})
+}
 async function cleaned(removed: string[]) {
   void center.value?.refresh()
   clips.value = clips.value.filter((c) => !removed.includes(c.id))
@@ -313,7 +317,11 @@ watch([options, busy, completed], async () => {
 async function connect() {
   try {
     const setup = await api<Config>('config')
-    const session = await api<{ clips: Clip[]; job?: Job }>('session')
+    const session = await api<{
+      clips: Clip[]
+      job?: Job
+      output?: { token: string; directory: string } | null
+    }>('session')
     const order = sessionStorage.getItem('order')?.split(',') || []
     const rank = (c: Clip) => (order.includes(c.id) ? order.indexOf(c.id) : Infinity)
     clips.value = session.clips.sort((a, b) => rank(a) - rank(b) || collator.compare(a.name, b.name))
@@ -340,6 +348,8 @@ async function connect() {
       }
     }
     job.value = session.job
+    // 恢复持久化的保存位置（prefs.outputDir 跨进程保留，每次 connect 都会懒加载进当前 owner）
+    if (session.output) destination.value = session.output
     // Old instances cache their latest job until expiry even after its file is removed.
     if (!setup.deleteResult && session.job?.id === localStorage.getItem('clipjoin.lastDeleted'))
       job.value = undefined
@@ -646,9 +656,7 @@ async function copyShareUrl() {
           <div v-if="config?.desktop" class="field">
             <div class="destination-head">
               <label>保存位置</label>
-              <button v-if="destination" :disabled="locked" @click="destination = undefined">
-                恢复默认
-              </button>
+              <button v-if="destination" :disabled="locked" @click="clearOutput">恢复默认</button>
             </div>
             <button
               class="destination"
