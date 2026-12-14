@@ -52,6 +52,7 @@ export function audioOnly(files, format, videoMap = []) {
     filters.push(audioFilter(file, index, i))
     labels.push('[a' + i + ']')
     if (file.a) {
+      if (file.trimmed) inputs.push('-ss', String(file.seek || 0), '-t', String(file.info.duration))
       inputs.push(...inputFlags, '-vn', '-i', file.path)
       index++
     }

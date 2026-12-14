@@ -97,6 +97,8 @@ export function plan(files, options, devices) {
     a.info.width * a.info.height >= b.info.width * b.info.height ? a : b,
   )
   const reasons = []
+  const watermark = files.some((f) => f.marks?.length)
+  if (watermark) reasons.push('去水印需要逐帧修复画面')
   const trimmed = files.some((f) => f.trimmed)
   if (trimmed) reasons.push('已精确裁剪，需同步处理画面和音频')
   if (mode === 'encode') reasons.push('已选择统一编码')
@@ -165,7 +167,7 @@ export function plan(files, options, devices) {
   )
   // In auto mode do not force GPU frames when a software frame-rate filter is required:
   // NVDEC frames would be downloaded and uploaded again for every frame.
-  const hwPath = hardware !== 'cpu' && !(hardware === 'auto' && needsRate)
+  const hwPath = !watermark && hardware !== 'cpu' && !(hardware === 'auto' && needsRate)
   // Keep decoder surfaces bounded. Unsupported streams stay on the existing mixed path.
   const cuda = !!(
     hwPath &&
@@ -234,6 +236,7 @@ export function plan(files, options, devices) {
     format,
     copy,
     trimmed,
+    watermark,
     blocked,
     reasons,
     width,

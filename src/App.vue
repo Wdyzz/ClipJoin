@@ -11,6 +11,7 @@ import {
   ElSelect,
 } from 'element-plus'
 import {
+  ScanLine,
   CircleHelp,
   ShieldCheck,
   Settings2,
@@ -40,8 +41,12 @@ import {
 } from 'lucide-vue-next'
 import ClipList from './ClipList.vue'
 import HardwareMonitor from './HardwareMonitor.vue'
+import DesktopStatus from './DesktopStatus.vue'
+import InspectClips from './InspectClips.vue'
 import { applyCuts, compact, edited, type Ranges } from './timeline'
 import TimelineEditor from './TimelineEditor.vue'
+import WatermarkEditor from './WatermarkEditor.vue'
+import { currentMarks, type MarkMap } from './watermark'
 import SmartCut from './SmartCut.vue'
 import BatchEditor from './BatchEditor.vue'
 import TaskCenter from './TaskCenter.vue'
@@ -79,6 +84,29 @@ function submitted(batch: Job[]) {
 }
 const ranges = ref<Ranges>({})
 const editorId = ref('')
+const reviewAt = ref<number>()
+const inspecting = ref(false)
+function applySuggestion(container: string) {
+  format.value = container
+  resolution.value = mode.value = 'auto'
+  inspecting.value = false
+  ElMessage.success('已应用推荐的容器、智能合并和自动分辨率')
+}
+watch(editorId, (id) => {
+  if (!id) reviewAt.value = undefined
+})
+const markId = ref('')
+const marks = ref<MarkMap>({})
+function openMarks(id: string) {
+  if (!config.value?.watermark) {
+    void ElMessageBox.alert(
+      '请安装 Python 3、opencv-python-headless 和 numpy 后重启 ClipJoin。安装命令见 README。其他功能可以继续使用。',
+      '去水印组件未就绪',
+    )
+    return
+  }
+  markId.value = id
+}
 function applyTimeline(order: Clip[], value: Ranges) {
   clips.value = order
   ranges.value = compact(order, value)
@@ -112,7 +140,7 @@ const busy = ref(false)
 const nvPreset = ref<'p2' | 'p4' | 'p6'>(loadedPrefs.nvPreset || 'p6')
 const hardware = ref<'auto' | 'gpu' | 'cpu'>(loadedPrefs.hardware || 'auto')
 const legacyLocal = computed(
-  () => config.value && !config.value.batches && location.hostname === '127.0.0.1',
+  () => config.value && config.value.watermark === undefined && location.hostname === '127.0.0.1',
 )
 const outputDir = computed(() => config.value?.outputDir || 'cache/.runtime-' + (location.port || 3000))
 const help = ref(false),
@@ -192,11 +220,15 @@ const strategies = [
   ['encode', '统一编码（高质量转码）'],
 ]
 const ids = computed(() => clips.value.map((c) => c.id))
-const singleCut = computed(() => clips.value.length === 1 && edited(clips.value[0], ranges.value))
+const singleMarked = computed(() => clips.value.length === 1 && !!marks.value[clips.value[0].id]?.length)
+const singleCut = computed(
+  () => clips.value.length === 1 && (singleMarked.value || edited(clips.value[0], ranges.value)),
+)
 const options = computed(() => {
   const [w, h] = resolution.value.split('x').map(Number)
   return {
     ids: ids.value,
+    watermarks: config.value?.watermark ? currentMarks(clips.value, marks.value) : undefined,
     ranges: config.value?.timeline ? compact(clips.value, ranges.value) : undefined,
     format: format.value,
     mode: mode.value,
@@ -284,6 +316,16 @@ async function connect() {
     const rank = (c: Clip) => (order.includes(c.id) ? order.indexOf(c.id) : Infinity)
     clips.value = session.clips.sort((a, b) => rank(a) - rank(b) || collator.compare(a.name, b.name))
     if (setup.timeline) {
+      if (setup.watermark) {
+        try {
+          marks.value = currentMarks(
+            clips.value,
+            JSON.parse(sessionStorage.getItem('clipjoin.marks') || '{}'),
+          )
+        } catch {
+          marks.value = {}
+        }
+      }
       try {
         ranges.value = compact(clips.value, JSON.parse(sessionStorage.getItem('clipjoin.timeline') || '{}'))
       } catch {
@@ -313,6 +355,10 @@ async function connect() {
   }
 }
 watch(ids, (list) => sessionStorage.setItem('order', list.join(',')))
+watch([ids, marks], () => {
+  if (config.value?.watermark)
+    sessionStorage.setItem('clipjoin.marks', JSON.stringify(currentMarks(clips.value, marks.value)))
+})
 watch([ids, ranges, audioIndexes], () => {
   if (config.value?.timeline) {
     sessionStorage.setItem('clipjoin.timeline', JSON.stringify(compact(clips.value, ranges.value)))
@@ -322,16 +368,16 @@ watch([ids, ranges, audioIndexes], () => {
 onMounted(connect)
 async function poll() {
   if (!job.value || !running.value) return
-  const id=job.value.id
+  const id = job.value.id
   try {
     const prevStatus = job.value.status
-    const state=await api<Job>('jobs/' + id)
-    if(job.value?.id!==id)return
-    job.value=state
+    const state = await api<Job>('jobs/' + id)
+    if (job.value?.id !== id) return
+    job.value = state
     interrupted.value = false
     if (prevStatus === 'running' && job.value.status === 'done') void cleanUpUsed()
   } catch (e) {
-    if(job.value?.id!==id)return
+    if (job.value?.id !== id) return
     if ((e as Error).message.includes('过期')) {
       job.value.status = 'failed'
       job.value.stage = '任务已过期'
@@ -506,6 +552,7 @@ async function copyShareUrl() {
           config ? '服务已连接' : '正在连接服务'
         }}</span><i></i>
         <HardwareMonitor />
+        <DesktopStatus :version="config?.version" />
         <TaskCenter
           v-if="config?.batches"
           ref="center"
@@ -524,14 +571,24 @@ async function copyShareUrl() {
         <h1>视频合并</h1>
         <p>将多个视频按顺序合并为一个文件，优先保留原始画质。</p>
       </div>
-      <span v-if="config" class="chip"
-        ><Cpu />{{
-          config.devices[0]?.engine ? config.devices[0].engine + ' GPU 加速可用' : 'CPU 回退可用'
-        }}</span
-      >
+      <div class="analysis-tools">
+        <button
+          v-if="config?.inspect && clips.length"
+          class="secondary inspect-trigger"
+          :disabled="busy || locked"
+          @click="inspecting = true"
+        >
+          <ScanLine />智能分析
+        </button>
+        <span v-if="config" class="chip"
+          ><Cpu />{{
+            config.devices[0]?.engine ? config.devices[0].engine + ' GPU 加速可用' : 'CPU 回退可用'
+          }}</span
+        >
+      </div>
     </div>
     <p v-if="legacyLocal" class="note legacy">
-      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开支持智能分组和自动章节的 v1.3。
+      <Info />当前窗口使用旧版服务。双击 start.cmd 可打开新版网页。
     </p>
     <div class="layout">
       <ClipList
@@ -540,6 +597,8 @@ async function copyShareUrl() {
         v-model:audioIndexes="audioIndexes"
         :config="config"
         :ranges="ranges"
+        :marks="marks"
+        @watermark="openMarks"
         @edit="editorId = $event"
         @batch="batching = true"
         @smartcut="smartcut = true"
@@ -767,11 +826,13 @@ async function copyShareUrl() {
             <Combine />{{
               submitting
                 ? '正在创建任务'
-                : singleCut
-                  ? '导出剪辑'
-                  : job?.status === 'failed'
-                    ? '重试合并'
-                    : '开始合并'
+                : singleMarked
+                  ? '导出去水印视频'
+                  : singleCut
+                    ? '导出剪辑'
+                    : job?.status === 'failed'
+                      ? '重试合并'
+                      : '开始合并'
             }}
           </button>
           <button v-else class="secondary start danger" @click="cancel"><XCircle />取消合并</button>
@@ -799,6 +860,12 @@ async function copyShareUrl() {
       <button v-if="job.result && job.chapters?.length" class="chapter-link" @click="center?.show()">
         <ListVideo />已写入 {{ job.chapters.length }} 个章节 · 前往任务中心导出
       </button>
+      <div v-if="job.watermarkStats?.length" class="stats">
+        <span
+          >去水印 · 区域命中 {{ job.watermarkStats.reduce((n, s) => n + s.hits, 0) }} /
+          {{ job.watermarkStats.reduce((n, s) => n + s.frames, 0) }} 帧次，未匹配时保留原画</span
+        >
+      </div>
       <div v-if="job.saveError" class="note warn">{{ job.saveError }}</div>
       <div v-if="job.result" class="result">
         <span
@@ -810,7 +877,7 @@ async function copyShareUrl() {
           <button class="secondary remove-result" :disabled="locked" @click="deleteResult">
             <Trash2 />{{ job.savedPath ? '删除缓存' : '删除' }}
           </button>
-          <button class="secondary" :disabled="locked || shareBusy" @click="onShare">
+          <button v-if="!config?.desktopApp" class="secondary" :disabled="locked || shareBusy" @click="onShare">
             <Smartphone />扫码分享
           </button>
           <a
@@ -832,6 +899,19 @@ async function copyShareUrl() {
       >
     </footer>
   </main>
+  <WatermarkEditor
+    v-if="markId"
+    :clips="clips"
+    :initial="markId"
+    :marks="marks"
+    @close="markId = ''"
+    @apply="
+      (m) => {
+        marks = m
+        markId = ''
+      }
+    "
+  />
   <BatchEditor
     v-if="batching && config"
     :clips="clips"
@@ -841,9 +921,29 @@ async function copyShareUrl() {
     @created="submitted"
     @close="batching = false"
   />
-  <SmartCut v-if="smartcut && config?.smartCut" :clips="clips" @apply="applySmartCut" @close="smartcut = false" />
+  <InspectClips
+    v-if="inspecting"
+    :clips="clips"
+    :options="options"
+    @close="inspecting = false"
+    @apply="applySuggestion"
+    @review="
+      (id, at) => {
+        inspecting = false
+        reviewAt = at
+        editorId = id
+      }
+    "
+  />
+  <SmartCut
+    v-if="smartcut && config?.smartCut"
+    :clips="clips"
+    @apply="applySmartCut"
+    @close="smartcut = false"
+  />
   <TimelineEditor
     v-if="editorId"
+    :initial-time="reviewAt"
     :initial="editorId"
     :clips="clips"
     :ranges="ranges"
@@ -909,6 +1009,15 @@ async function copyShareUrl() {
       <p>
         文件名中的数字按 1、2、10
         排序。拖动行首手柄调整顺序，也可选中手柄后按上下键。手动排序后，新增视频会追加到末尾。
+      </p>
+      <h3><MonitorPlay />去水印</h3>
+      <p>
+        请在有权处理的视频中框选水印。固定台标选「固定」，会移动或跳位时选「自动跟踪」，匀速移动也可以设置起点和终点。选择「预览
+        10 秒」核对效果。低置信度时保留原画，命中帧数仅表示执行了修复。
+      </p>
+      <p>
+        单个视频也可直接导出。批量套用会在各视频同一时间和相对位置取样，请逐个检查。修复由 CPU 处理，可用
+        GPU 编码，无法无损直出。
       </p>
       <h3><ArrowRight />选择输出</h3>
       <p>

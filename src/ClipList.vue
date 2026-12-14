@@ -19,6 +19,7 @@ import {
   Zap,
   Scissors,
   Sparkles,
+  Eraser,
 } from 'lucide-vue-next'
 import Artwork from './Artwork.vue'
 import { kept, edited, stamp, type Ranges } from './timeline'
@@ -26,6 +27,7 @@ import { api, bytes, clock, collator, extensions, upload, type Clip, type Config
 
 const props = defineProps<{
   ranges: Ranges
+  marks: Record<string, unknown[]>
   config?: Config
   locked: boolean
   audioIndexes?: Record<string, number>
@@ -36,6 +38,7 @@ const emit = defineEmits<{
   edit: [id: string]
   batch: []
   smartcut: []
+  watermark: [id: string]
   limits: [value: Config['limits']]
   'update:audioIndexes': [value: Record<string, number>]
 }>()
@@ -445,6 +448,14 @@ async function removeByIds(ids: string[]) {
           >
             <Sparkles />去片头片尾
           </button>
+          <button
+            v-if="config.watermark !== undefined"
+            class="secondary watermark-launch"
+            :disabled="disabled"
+            @click="emit('watermark', clips[0].id)"
+          >
+            <Eraser />去水印
+          </button>
           <span v-if="hasCuts">已剪去 {{ stamp(duration - keptDuration) }}</span>
         </div>
         <div class="row cols">
@@ -503,6 +514,15 @@ async function removeByIds(ids: string[]) {
                 </template>
                 <template v-else>
                   <span :title="c.name">{{ c.name }}</span>
+                  <button
+                    v-if="marks[c.id]?.length"
+                    :disabled="disabled"
+                    class="mark-count"
+                    :title="'编辑去水印 · ' + c.name"
+                    @click="emit('watermark', c.id)"
+                  >
+                    <Eraser />{{ marks[c.id].length }}
+                  </button>
                   <small v-if="c.local" class="source-tag" title="本机只读，不占用上传缓存">本机</small>
                   <button class="mini" :disabled="disabled" @click.stop="startEdit(c)" title="重命名">
                     <Pencil />

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { ElDialog, ElMessageBox, ElMessage } from 'element-plus'
-import { HardDrive, Trash2, ShieldCheck } from 'lucide-vue-next'
+import { FolderOpen, HardDrive, Trash2, ShieldCheck } from 'lucide-vue-next'
 import { api, bytes } from './api'
 
 defineProps<{ disabled: boolean }>()
@@ -12,6 +12,42 @@ const groups = [
   { key: 'results', label: '已完成的合并结果', hint: '清理后下载和分享链接失效' },
 ]
 type Item = { kind: string; id: string; size: number; linked?: boolean }
+type LocationInfo = {
+  current: string
+  next: string
+  fallback: string
+  warning: string
+  free: number | null
+  nextFree: number | null
+}
+type LocationAction = () => Promise<LocationInfo | { error: string } | null>
+const desktop = (
+  window as Window & {
+    clipjoin?: {
+      cache: () => Promise<LocationInfo>
+      chooseCache: LocationAction
+      undoCache: LocationAction
+      resetCache: LocationAction
+      restartCache: () => Promise<void>
+    }
+  }
+).clipjoin
+const locationInfo = ref<LocationInfo>()
+const pending = computed(() => locationInfo.value?.current !== locationInfo.value?.next)
+async function changeLocation(action: LocationAction) {
+  loading.value = true
+  try {
+    const result = await action()
+    if (!result) return
+    if ('error' in result) return ElMessage.error(result.error)
+    locationInfo.value = result
+    ElMessage.success(pending.value ? '缓存位置已保存，重启后生效' : '已保留当前缓存目录')
+  } catch {
+    ElMessage.error('无法修改缓存位置，请重试')
+  } finally {
+    loading.value = false
+  }
+}
 const visible = ref(false),
   loading = ref(false)
 const items = ref<Item[]>([]),
@@ -27,6 +63,7 @@ async function refresh() {
   loading.value = true
   try {
     const data = await api<{ items: Item[]; protectedBytes: number }>('cache')
+    if (desktop?.cache) locationInfo.value = await desktop.cache()
     items.value = data.items
     protectedBytes.value = data.protectedBytes
     selected.value = data.items.some((i) => i.kind === 'previews') ? ['previews'] : []
@@ -80,7 +117,7 @@ async function clear() {
     v-model="visible"
     title="缓存管理"
     append-to-body
-    width="min(460px,94vw)"
+    :width="locationInfo ? 'min(540px,94vw)' : 'min(460px,94vw)'"
     :close-on-click-modal="false"
   >
     <div class="cache-summary">
@@ -90,6 +127,48 @@ async function clear() {
       </div>
       <span>使用中 {{ bytes(protectedBytes) }}</span>
     </div>
+    <section v-if="desktop && locationInfo" class="cache-location">
+      <div class="cache-line">
+        <strong>临时缓存目录</strong>
+        <small v-if="locationInfo.free !== null">磁盘可用 {{ bytes(locationInfo.free) }}</small>
+      </div>
+      <div class="cache-path">{{ locationInfo.current }}</div>
+      <div class="cache-line">
+        <button
+          class="secondary"
+          :disabled="loading || disabled"
+          @click="changeLocation(desktop.chooseCache)"
+        >
+          <FolderOpen />更改目录
+        </button>
+        <button
+          v-if="locationInfo.next !== locationInfo.fallback || locationInfo.warning"
+          :disabled="loading || disabled"
+          @click="changeLocation(desktop.resetCache)"
+        >
+          恢复默认
+        </button>
+      </div>
+      <p v-if="locationInfo.warning" class="cache-warning">{{ locationInfo.warning }}</p>
+      <div v-else-if="pending" class="cache-pending">
+        <div class="cache-line">
+          <strong>下次启动使用</strong>
+          <small v-if="locationInfo.nextFree !== null">磁盘可用 {{ bytes(locationInfo.nextFree) }}</small>
+        </div>
+        <div class="cache-path">{{ locationInfo.next }}</div>
+        <div class="cache-line">
+          <button class="primary" :disabled="loading || disabled" @click="desktop.restartCache()">
+            重启生效
+          </button>
+          <button :disabled="loading || disabled" @click="changeLocation(desktop.undoCache)">
+            撤销更改
+          </button>
+        </div>
+      </div>
+      <p class="cache-caption">
+        自定义位置使用 ClipJoinCache 子目录。重启后切换，旧缓存不会自动搬移或删除。下方清理仅针对当前目录。
+      </p>
+    </section>
     <label v-for="row in rows" :key="row.key" class="cache-row" :class="{ empty: !row.entries.length }">
       <input
         type="checkbox"
@@ -117,6 +196,55 @@ async function clear() {
   </el-dialog>
 </template>
 <style scoped>
+.cache-location {
+  margin-top: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+.cache-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cache-line small,
+.cache-caption {
+  color: var(--muted);
+  font-size: 12px;
+}
+.cache-path {
+  overflow-wrap: anywhere;
+  margin: 8px 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: text;
+}
+.cache-caption,
+.cache-warning {
+  margin: 10px 0 0;
+  line-height: 1.6;
+}
+.cache-warning {
+  color: #a15c10;
+}
+.cache-pending {
+  margin-top: 12px;
+  padding: 12px;
+  background: #f4f5ff;
+  border-radius: 10px;
+}
+.cache-pending strong {
+  color: var(--accent);
+}
+.cache-line button {
+  font-size: 13px;
+}
+.cache-line .secondary,
+.cache-line .primary {
+  height: 34px;
+  padding: 0 13px;
+}
 .cache-row,
 .cache-summary,
 .cache-footer,

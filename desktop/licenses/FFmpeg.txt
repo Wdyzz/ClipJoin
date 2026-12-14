@@ -1,0 +1,5 @@
+ClipJoin uses the unmodified FFmpeg and FFprobe executables distributed separately by Gyan, Windows essentials build (8.1). These utilities are licensed under GNU GPL v3 or later. Run ffmpeg.exe -version and -buildconf for the full version and configuration. See GPL-3.0.txt in this directory.
+https://www.gyan.dev/ffmpeg/builds/
+https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz
+https://github.com/GyanD/codexffmpeg
+FFmpeg is a trademark of Fabrice Bellard.

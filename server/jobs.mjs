@@ -6,6 +6,7 @@ import { encoders, deviceArgs, scaleFilter, inputFlags, run, probe, ffmpeg } fro
 import { audioFilter, concatInput, direct, writeList } from './streams.mjs'
 import { parallelEncode } from './parallel.mjs'
 import { withChapters, writeChapters } from './chapters.mjs'
+import { renderMarked } from './watermark.mjs'
 import { saveResult, validateSource } from './desktop.mjs'
 const cores = availableParallelism()
 
@@ -112,6 +113,21 @@ export async function execute(job, files, dir) {
       lastTime = now
       lastSeconds = seconds
       state.percent = Math.max(state.percent, Math.min(99, Math.floor((seconds / p.duration) * 100)))
+    }
+    if (p.watermark) {
+      state.stage =
+        (files.some((f) => f.marks?.some((r) => r.mask === 'ai'))
+          ? 'ProPainter 多帧修复 · '
+          : '去水印 · ') + state.stage
+      const result = await renderMarked(files, p, codec, {
+        ...opts,
+        copyAudio,
+        chapters: state.chapters,
+        output,
+        progress,
+      })
+      state.watermarkStats = result.stats.flat()
+      return
     }
     const operation =
       p.copy || p.copyVideo ? direct(files, p) : transcode(files, p, codec, gpuScale, cuda, copyAudio)

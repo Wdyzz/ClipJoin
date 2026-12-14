@@ -22,11 +22,14 @@ export type Clip = {
   thumbnail: boolean
 }
 export type Config = {
+  inspect?: boolean
+  watermark?: boolean
   batches?: boolean
   timeline?: boolean
   smartCut?: boolean
   version?: string
   desktop?: boolean
+  desktopApp?: boolean
   smartMerge?: boolean
   deleteResult?: boolean
   nvPresets?: string[]
@@ -65,6 +68,7 @@ export type HardwareSample = {
   ts: number
 }
 export type Plan = {
+  format: string
   trimmed?: boolean
   duration: number
   copy: boolean
@@ -113,6 +117,7 @@ export type AnalyzeState = {
   warnings?: string[]
 }
 export type Job = {
+  watermarkStats?: { hits: number; frames: number }[]
   name: string
   created: number
   batchId?: string

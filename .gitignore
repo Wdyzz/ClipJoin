@@ -9,3 +9,5 @@ cache/
 .env.*
 !.env.example
 .test-*/
+release/
+__pycache__/

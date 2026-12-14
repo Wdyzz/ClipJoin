@@ -15,12 +15,14 @@ import { detect, probe, root } from './media.mjs'
 import { getThumbnail } from './thumbnails.mjs'
 import { monitor } from './monitor.mjs'
 import { createAnalyzer } from './analyze.mjs'
+import { inspectRoute } from './inspect.mjs'
 import { dropFeatures, EDGE, loadAudio, loadVideo } from './features.mjs'
 import { plan, filename, check } from './plan.mjs'
 import { capacity, diskSpace, MiB } from './capacity.mjs'
 import { groupClips } from './groups.mjs'
 import { chapterList } from './chapters.mjs'
 import { createQueue, statusOf } from './queue.mjs'
+import { regionsFor, frameGeometry, watermarkAvailable, watermarkRoutes } from './watermark.mjs'
 
 function limit(name, fallback) {
   const n = Number(process.env[name] ?? fallback)
@@ -31,12 +33,12 @@ const host = process.env.HOST || '127.0.0.1'
 const autoOpen = process.platform === 'win32' && process.argv.includes('--open')
 // Bump this whenever the on-disk layout changes; old instances must not be reused.
 const storage = 'cache-v1'
-const version = '1.3.0'
+const version = '2.0.1'
 // Leave a previous instance and its in-memory downloads intact during a local upgrade.
 async function launcherPort() {
   if (!autoOpen || host !== '127.0.0.1' || process.env.PORT || process.env.DATA_DIR) return 3000
   let vacant
-  for (const candidate of [3000, 3001, 3002, 3003, 3004]) {
+  for (const candidate of [3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007, 3008]) {
     try {
       const response = await fetch('http://127.0.0.1:' + candidate + '/api/config', {
         signal: AbortSignal.timeout(1500),
@@ -82,7 +84,7 @@ function openBrowser(localUrl) {
 
 // All startup code runs inside main() so this file is free of top-level await.
 // That lets esbuild bundle it into CJS format for the Node SEA single-executable build.
-async function main() {
+export async function startService(shell) {
   const port = limit('PORT', await launcherPort())
   const cookieName = 'clipjoin_v2_' + port
   const cookiePattern = new RegExp('(?:^|; )' + cookieName + '=([0-9a-f-]{36})[.]([a-f0-9]{64})')
@@ -124,10 +126,14 @@ async function main() {
   await mkdir(dir, { recursive: true })
   // Analysis metadata lives outside the day folders and never mixes with uploads.
   const analysisFolder = path.join(cacheRoot, '.analysis')
-  const prefsFile = path.join(analysisFolder, 'prefs.json')
+  const prefsFile = shell?.prefsFile ?? path.join(analysisFolder, 'prefs.json')
   const prefs = { warm: true }
   try {
-    Object.assign(prefs, JSON.parse(await readFile(prefsFile, 'utf8')))
+    const stored = await readFile(prefsFile, 'utf8').catch((err) => {
+      if (err.code === 'ENOENT' && shell?.legacyPrefs) return readFile(shell.legacyPrefs, 'utf8')
+      throw err
+    })
+    Object.assign(prefs, JSON.parse(stored))
   } catch {
     // 没有设置文件时使用默认值。
   }
@@ -150,7 +156,7 @@ async function main() {
     const f = warm.shift()
     if (!f || !files.has(f.id)) return
     const busy = [...jobs.values()].some(
-      (job) => job.status === 'running' || job.status === 'queued',
+      (job) => job.state.status === 'running' || job.state.status === 'queued',
     )
     if (busy) {
       warm.unshift(f)
@@ -166,7 +172,7 @@ async function main() {
     }
     if (warm.length) warmTimer = setTimeout(runWarm, 4000)
   }
-  const devices = await detect()
+  const [devices, watermark] = await Promise.all([detect(), watermarkAvailable()])
   const excluded = await Promise.all([cacheRoot, dir].map((folder) => realpath(folder)))
   const destinations = new Map()
   const desktop = (req) =>
@@ -208,6 +214,16 @@ async function main() {
   const sign = (id) => createHmac('sha256', secret).update(id).digest('hex')
   const app = express()
   app.disable('x-powered-by')
+  if (shell)
+    app.use((req, res, next) => {
+      if (req.headers.host !== localUrl.host || req.headers['x-clipjoin-window'] !== shell.token)
+        return res.sendStatus(403)
+      res.set(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+      )
+      next()
+    })
   app.use('/api', (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
     check(
@@ -226,6 +242,7 @@ async function main() {
   })
   app.use('/api/cache/clear', express.json({ limit: '96kb' }))
   app.use('/api/batches', express.json({ limit: '96kb' }))
+  app.use(['/api/jobs', '/api/plan', '/api/inspect'], express.json({ limit: '96kb' }))
   app.use(express.json({ limit: '16kb' }))
   function owned(map, id, req) {
     const x = map.get(id)
@@ -249,19 +266,33 @@ async function main() {
     check(originals.reduce((sum, f) => sum + f.size, 0) <= caps.total, '超出任务大小限制', 413)
     return originals
   }
-  function selection(req, body = req.body) {
+  function selection(req, body = req.body, inspecting = false) {
     const originals = sourcesFor(req, body?.ids)
     // Snapshot track choices without mutating other previews or running jobs.
     const audioMap = body.audioIndexes || {}
+    const marks = body.watermarks ?? {}
+    check(
+      typeof marks === 'object' &&
+        !Array.isArray(marks) &&
+        Object.keys(marks).every((id) => body.ids.includes(id)),
+      '水印素材无效',
+    )
     const sources = originals.map((f) => {
       const index = audioMap[f.id] ?? 0
       check(Number.isInteger(index) && (index === 0 || f.audios[index]), '音轨选择无效')
-      return { ...f, info: { ...f.info }, a: f.audios[index] }
+      return { ...f, info: { ...f.info }, a: f.audios[index], marks: regionsFor(f, marks[f.id]) }
     })
     const clips = segments(sources, body.ranges, limits.segments)
     check(clips.length <= limits.segments, '剪辑片段最多 ' + limits.segments + ' 个')
-    check(originals.length >= 2 || clips.some((f) => f.trimmed), '请至少添加两个视频，或先裁剪当前视频')
-    return { originals, clips, preview: plan(clips, body, devices) }
+    const marked = clips.some((f) => f.marks.length)
+    check(!marked || watermark, '去水印需要安装 Python、OpenCV 和 NumPy', 503)
+    check(
+      inspecting || originals.length >= 2 || marked || clips.some((f) => f.trimmed),
+      '请至少添加两个视频，或先裁剪当前视频',
+    )
+    const preview = plan(clips, body, devices)
+    if (marked) for (const clip of sources) frameGeometry(clip, preview.width, preview.height)
+    return { originals, clips, preview }
   }
   const remove = (file) => rm(file, { force: true, maxRetries: 3 }).catch(console.error)
   async function forget(f) {
@@ -309,10 +340,13 @@ async function main() {
       devices,
       version,
       batches: true,
+      watermark,
       timeline: true,
       desktop: desktop(req),
+      desktopApp: !!shell,
       smartMerge: true,
       smartCut: true,
+      inspect: true,
       nvPresets: ['p6', 'p4', 'p2'],
       storage,
       outputDir: dir,
@@ -355,7 +389,7 @@ async function main() {
 
   app.post('/api/local/output', async (req, res) => {
     const signal = nativeRequest(req, res)
-    const [selected] = await pick('output', signal)
+    const [selected] = await (shell?.pick ?? pick)('output', signal)
     if (!selected) return res.sendStatus(204)
     const directory = await selectedPath(selected, excluded)
     check((await stat(directory)).isDirectory(), '请选择文件夹')
@@ -367,7 +401,7 @@ async function main() {
     const signal = nativeRequest(req, res)
     const kind = req.body?.kind
     check(kind === 'files' || kind === 'folder', '请选择文件或文件夹')
-    const paths = await pick(kind, signal)
+    const paths = await (shell?.pick ?? pick)(kind, signal)
     if (!paths.length) return res.json({ clips: [], failed: [] })
     const input = await localInputs(paths, kind, excluded, limits.count, signal)
     const folder = uploadFolder()
@@ -501,6 +535,7 @@ async function main() {
     res.json(f.info)
   })
   previewRoutes(app, (req) => owned(files, req.params.id, req))
+  watermarkRoutes(app, (req) => owned(files, req.params.id, req), watermark)
   app.get('/api/files/:id/thumb', async (req, res) => {
     const file = owned(files, req.params.id, req)
     check(file.info, '文件仍在上传', 409)
@@ -517,6 +552,7 @@ async function main() {
     res.sendStatus(204)
   })
   app.post('/api/plan', (req, res) => res.json(selection(req).preview))
+  app.post('/api/inspect', inspectRoute(selection, devices))
   app.post('/api/groups', (req, res) => {
     const sources = sourcesFor(req, req.body?.ids)
     res.json(
@@ -536,12 +572,8 @@ async function main() {
     res.status(202).json(analysis.submit(sources, req.body?.options, req.owner))
   })
   app.get('/api/analyze/:id', (req, res) => res.json(analysis.status(req.params.id, req.owner)))
-  app.get('/api/analyze/:id/result', (req, res) =>
-    res.json(analysis.result(req.params.id, req.owner)),
-  )
-  app.post('/api/analyze/:id/cancel', (req, res) =>
-    res.json(analysis.cancel(req.params.id, req.owner)),
-  )
+  app.get('/api/analyze/:id/result', (req, res) => res.json(analysis.result(req.params.id, req.owner)))
+  app.post('/api/analyze/:id/cancel', (req, res) => res.json(analysis.cancel(req.params.id, req.owner)))
   app.post('/api/analyze/:id/apply', async (req, res) =>
     res.json(await analysis.apply(req.params.id, req.owner)),
   )
@@ -584,10 +616,24 @@ async function main() {
     return { originals, clips, preview, name, chapters, request: body }
   }
   function batchItems(req, submit) {
-    const { groups, ids: ignored, ranges = {}, audioIndexes = {}, ...common } = req.body || {}
+    const {
+      groups,
+      ids: ignored,
+      ranges = {},
+      audioIndexes = {},
+      watermarks = {},
+      ...common
+    } = req.body || {}
     check(Array.isArray(groups) && groups.length && groups.length <= limits.count, '请选择有效分组')
     const ids = groups.flatMap((g) => g?.ids)
     check(ids.length <= limits.count && new Set(ids).size === ids.length, '每个素材只能分配一次')
+    check(
+      watermarks &&
+        typeof watermarks === 'object' &&
+        !Array.isArray(watermarks) &&
+        Object.keys(watermarks).every((id) => ids.includes(id)),
+      '水印素材无效',
+    )
     check(
       ranges &&
         typeof ranges === 'object' &&
@@ -614,6 +660,7 @@ async function main() {
             ids: group.ids,
             ranges: pick(ranges),
             audioIndexes: pick(audioIndexes),
+            watermarks: pick(watermarks),
           },
           submit,
         )
@@ -843,6 +890,22 @@ async function main() {
   }
   await clean()
   setInterval(() => clean().catch(console.error), 60000).unref()
+  if (shell) {
+    return new Promise((resolve, reject) => {
+      const server = app.listen(port, host, (err) => {
+        if (err) return reject(err)
+        resolve({
+          url: localUrl.href,
+          busy: () =>
+            uploads > 0 ||
+            [...jobs.values()].some((j) => j.downloads || ['queued', 'running'].includes(j.state.status)) ||
+            [...files.values()].some((f) => f.refs > 0 || f.writer),
+          hasWork: () => files.size > 0 || jobs.size > 0,
+        })
+      })
+      server.requestTimeout = 3600000
+    })
+  }
   const server = app.listen(port, host, async (error) => {
     if (error) {
       // Another double-click may have started the service during hardware detection.
@@ -862,7 +925,8 @@ async function main() {
 }
 
 // Go.
-main().catch((err) => {
-  console.error(err)
-  process.exit(1)
-})
+if (!process.versions.electron)
+  startService().catch((err) => {
+    console.error(err)
+    process.exit(1)
+  })

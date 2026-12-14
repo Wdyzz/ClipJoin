@@ -1,0 +1,39 @@
+appId: com.wdyzz.clipjoin
+productName: ClipJoin
+artifactName: ClipJoin-Setup-${version}-${arch}.${ext}
+directories:
+  output: release
+electronDist: node_modules/electron/dist
+npmRebuild: false
+files:
+  - dist/**/*
+  - desktop/*.cjs
+  - server/*.mjs
+  - package.json
+extraResources:
+  - from: tools
+    to: tools
+    filter: [ffmpeg.exe, ffprobe.exe]
+  - from: server
+    to: workers
+    filter: ['*.py']
+  - from: desktop/licenses
+    to: licenses
+  - from: desktop/icon.png
+    to: icon.png
+win:
+  icon: desktop/icon.png
+  target: nsis
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  deleteAppDataOnUninstall: false
+  installerLanguages: [zh_CN, en_US]
+publish:
+  provider: github
+  owner: Wdyzz
+  repo: ClipJoin
+  releaseType: release

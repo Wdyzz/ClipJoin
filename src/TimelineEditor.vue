@@ -28,6 +28,7 @@ const props = defineProps<{
   clips: Clip[]
   ranges: Ranges
   initial: string
+  initialTime?: number
   limit: number
   audioIndexes: Record<string, number>
 }>()
@@ -311,7 +312,9 @@ function hotkey(e: KeyboardEvent) {
 }
 onMounted(() => {
   dialog.value?.showModal()
-  select(selected.value)
+  const time = props.initialTime
+  const i = time === undefined ? 0 : sections.value.findIndex((s) => time >= s.start && time < s.end)
+  select(selected.value, Math.max(i, 0), false, i < 0 ? undefined : time)
 })
 onBeforeUnmount(() => dialog.value?.close())
 </script>

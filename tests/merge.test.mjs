@@ -72,6 +72,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
       DATA_DIR: dir,
       CACHE_DIR: path.join(dir, 'cache'),
       MAX_JOBS: '1',
+      MAX_QUEUE: '2',
       FILE_MB: '8',
       STORAGE_MB: '60',
     },
@@ -117,7 +118,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
       return Buffer.from(await response.arrayBuffer())
     return code === 204 ? null : response.json()
   }
-  const { devices, limits } = await call('config')
+  const { devices, limits, watermark } = await call('config')
   assert.equal(limits.parallelUploads, 4)
   assert.equal(limits.file, 8 * 1024 ** 2)
   assert.equal(limits.total, 20 * 1024 ** 2)
@@ -472,6 +473,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   )
   await call('jobs', ordered, 429)
   const pending = await call('batches', { ...batch, allowEncode: true }, 202)
+  await call('batches', { ...batch, allowEncode: true }, 429)
   assert.deepEqual(
     pending.map((j) => j.status),
     ['queued', 'queued'],
@@ -503,6 +505,123 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   )
   for (const id of ids) await call('files/' + id, undefined, 204, 'DELETE')
   assert.ok(!(await readdir(cacheDir)).includes(port + '-' + ids[0] + '.jpg'))
+  if (watermark) {
+    const logo = path.join(dir, 'logo.mp4')
+    await run(ffmpeg, [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0x404040:s=320x180:r=20:d=3',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=white:s=40x20:r=20:d=3,drawbox=5:4:10:12:black:fill,drawbox=22:2:15:9:black:fill',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=420:duration=3',
+      '-filter_complex',
+      "[0:v][1:v]overlay=x='if(lt(t,1),20+80*t,240)':y=60:enable='lt(t,1)+gte(t,2)',drawbox=10:120:32:18:white:fill[v]",
+      '-map',
+      '[v]',
+      '-map',
+      '2:a',
+      '-c:a',
+      'aac',
+      '-c:v',
+      'libx264',
+      '-crf',
+      '10',
+      logo,
+    ])
+    const markId = (await call('files?name=logo.mp4', await readFile(logo), 201)).id
+    const track = {
+      mode: 'track',
+      mask: 'box',
+      x: 18 / 320,
+      y: 58 / 180,
+      w: 44 / 320,
+      h: 24 / 180,
+      sample: 0,
+    }
+    const fixed = { mode: 'fixed', mask: 'box', x: 8 / 320, y: 118 / 180, w: 36 / 320, h: 22 / 180 }
+    const marked = { ids: [markId], watermarks: { [markId]: [track, fixed] }, chapters: true }
+    assert.equal((await call('plan', { ...marked, mode: 'copy' })).blocked, true)
+    await call('plan', { ...marked, watermarks: { [markId]: [{ ...track, x: 1 }] } }, 400)
+    for (const params of [{ ink: 'unknown' }, { threshold: 4 }, { threshold: 60.5 }]) {
+      await call('plan', { ...marked, watermarks: { [markId]: [{ ...track, mask: 'ai', ...params }] } }, 400)
+    }
+    await call('jobs', marked, 409)
+    const route = 'files/' + markId + '/watermark-preview'
+    cookie = undefined
+    await call(route, { start: 0, regions: [track] }, 404)
+    cookie = owner
+    const comparison = await fetch('http://127.0.0.1:' + port + '/api/' + route, {
+      method: 'POST',
+      headers: { cookie, 'Content-Type': 'application/json', 'X-ClipJoin': '1' },
+      body: JSON.stringify({ start: 0, regions: [track, fixed] }),
+    })
+    if (!comparison.ok) assert.fail(await comparison.text())
+    assert.deepEqual(JSON.parse(comparison.headers.get('X-ClipJoin-Hits')), [
+      { frames: 60, hits: 40 },
+      { frames: 60, hits: 60 },
+    ])
+    const previewPath = path.join(dir, 'compare.mp4')
+    await writeFile(previewPath, new Uint8Array(await comparison.arrayBuffer()))
+    assert.equal((await probe(previewPath)).info.width, 640)
+    const repaired = await finish(await call('jobs', { ...marked, allowEncode: true }, 202))
+    assert.deepEqual(repaired.job.watermarkStats, [
+      { frames: 60, hits: 40 },
+      { frames: 60, hits: 60 },
+    ])
+    const markedOut = path.join(dir, 'marked.mp4')
+    await writeFile(markedOut, await call('jobs/' + repaired.job.id + '/download'))
+    const pixels = execFileSync(
+      ffmpeg,
+      ['-v', 'error', '-i', markedOut, '-an', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'],
+      { windowsHide: true, maxBuffer: 8e6 },
+    )
+    assert.equal(pixels.length, 60 * 320 * 180)
+    assert.ok(pixels.every((value) => Math.abs(value - 64) < 15))
+    assert.equal((await probe(markedOut)).info.audio, 'aac')
+    const linear = { ...track, mode: 'linear', tx: 98 / 320, ty: track.y, end: 1 }
+    const cuts = {
+      ...marked,
+      engine: 'CPU',
+      allowEncode: true,
+      resolution: { width: 480, height: 360 },
+      ranges: {
+        [markId]: [
+          { start: 0.25, end: 0.75 },
+          { start: 2, end: 2.5 },
+        ],
+      },
+      watermarks: { [markId]: [linear, { ...track, start: 2 }, fixed] },
+    }
+    const trimmed = await finish(await call('jobs', cuts, 202))
+    assert.deepEqual(
+      trimmed.job.watermarkStats.map((s) => s.hits),
+      [10, 0, 10, 0, 10, 10],
+    )
+    assert.equal(trimmed.job.result.duration, 1)
+    assert.equal(trimmed.job.result.width, 480)
+    await writeFile(markedOut, await call('jobs/' + trimmed.job.id + '/download'))
+    const resultMedia = await probe(markedOut, { chapters: true })
+    assert.ok(Math.abs(resultMedia.a.duration - 1) < 0.05)
+    assert.equal(resultMedia.chapters.length, 1)
+    const cancellable = await call(
+      'jobs',
+      { ...marked, allowEncode: true, format: 'webm', resolution: { width: 1920, height: 1080 } },
+      202,
+    )
+    await pause(300)
+    await call('jobs/' + cancellable.id + '/cancel', {})
+    await finish(cancellable, 'cancelled')
+    assert.ok(!(await readdir(dir)).some((n) => n.includes(cancellable.id)))
+    await call('files/' + markId, undefined, 204, 'DELETE')
+  }
 })
 
 test('encoder failure, CPU recovery and failure log', async (t) => {

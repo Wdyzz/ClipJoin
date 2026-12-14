@@ -14,10 +14,11 @@ import {
 } from 'lucide-vue-next'
 import { api, type Clip, type Group, type Plan, type Chapter, type Job } from './api'
 import { edited, kept, stamp, type Ranges } from './timeline'
+import type { MarkMap } from './watermark'
 
 const props = defineProps<{
   clips: Clip[]
-  settings: { ranges?: Ranges; format: string; audioIndexes: Record<string, number> }
+  settings: { ranges?: Ranges; format: string; audioIndexes: Record<string, number>; watermarks?: MarkMap }
   destination?: { token: string; directory: string }
   concurrency: number
 }>()
@@ -59,6 +60,7 @@ const payload = computed(() => {
     chapters: chapters.value,
     ranges: selected(props.settings.ranges || {}),
     audioIndexes: selected(props.settings.audioIndexes),
+    watermarks: selected(props.settings.watermarks || {}),
   }
 })
 const duration = (g: Group) =>
@@ -115,10 +117,12 @@ watch(
       (g) =>
         !g.name.trim() ||
         !g.ids.length ||
-        (g.ids.length === 1 && !edited(clip(g.ids[0]), props.settings.ranges || {})),
+        (g.ids.length === 1 &&
+          !props.settings.watermarks?.[g.ids[0]]?.length &&
+          !edited(clip(g.ids[0]), props.settings.ranges || {})),
     )
     if (invalid >= 0) {
-      error.value = '第 ' + (invalid + 1) + ' 组需要名称和至少两个视频，单个视频请先裁剪。'
+      error.value = '第 ' + (invalid + 1) + ' 组需要名称和至少两个视频，单个视频请先裁剪或设置去水印。'
       return
     }
     checking.value = true
@@ -266,9 +270,12 @@ async function submit() {
         请调整分组，或返回主页面切换合并策略。
       </div>
       <div v-else-if="plans.some((p) => !p.plan.copy && !p.plan.copyVideo)" class="problem">
-        为兼容输出格式将进行高质量转码，涉及 {{plans.filter(p=>!p.plan.copy && !p.plan.copyVideo).length}} 组。
+        为兼容输出格式将进行高质量转码，涉及
+        {{ plans.filter((p) => !p.plan.copy && !p.plan.copyVideo).length }} 组。
       </div>
-      <div v-else-if="plans.some(p=>p.plan.copyVideo)" class="problem">部分组仅转换音频，视频保留原画。</div>
+      <div v-else-if="plans.some((p) => p.plan.copyVideo)" class="problem">
+        部分组仅转换音频，视频保留原画。
+      </div>
       <div class="bottom">
         <span>{{
           checking
@@ -392,11 +399,14 @@ select {
   font-size: 14px;
   font-weight: 600;
 }
-.filename input:focus,select:focus {
-  outline:2px solid #9d99ff;
-  outline-offset:1px;
+.filename input:focus,
+select:focus {
+  outline: 2px solid #9d99ff;
+  outline-offset: 1px;
 }
-.problem {text-align:left}
+.problem {
+  text-align: left;
+}
 input[type='number'] {
   width: 56px;
 }
