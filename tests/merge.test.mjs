@@ -207,7 +207,9 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   await call('files?name=..%2Ffile.mp4', Buffer.from('a'), 400)
   await call('files?name=bad.mp4', Buffer.from('not media'), 422)
   const mixed = { ids: [ids[0], ids[3]] }
-  assert.equal((await call('plan', { ...mixed, mode: 'copy' })).blocked, true)
+  const blocked = await call('plan', { ...mixed, mode: 'copy' })
+  assert.equal(blocked.blocked, true)
+  assert.equal(blocked.estimate, undefined)
   await call('jobs', mixed, 409)
   async function finish(job, status = 'done') {
     let observed = false
@@ -222,6 +224,9 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
     return { job, log }
   }
   const ordered = { ids: [ids[2], ids[0], ids[1]] }
+  const directEstimate = (await call('plan', ordered)).estimate
+  assert.ok(directEstimate.seconds[0] > 0 && directEstimate.seconds[1] >= directEstimate.seconds[0])
+  assert.equal(directEstimate.bytes[0], directEstimate.bytes[1])
   const { job: copy, log } = await finish(await call('jobs', { ...ordered, chapters: true }, 202))
   assert.match(log, /"-c" "copy"/)
   const result = path.join(dir, 'result.mp4')
@@ -280,6 +285,7 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   const preview = await call('plan', cuts)
   assert.ok(Math.abs(preview.duration - 1.2) < 1e-6)
   assert.ok(preview.trimmed && !preview.copy && !preview.copyAudio && !preview.copyVideo)
+  assert.ok(preview.estimate.bytes[1] > preview.estimate.bytes[0])
   assert.ok((await call('plan', { ...cuts, mode: 'copy' })).blocked)
   await call('jobs', cuts, 409)
   for (const invalid of [
@@ -454,10 +460,9 @@ test('end-to-end FFmpeg API', { timeout: 120000 }, async (t) => {
   )
   const batch = { groups, chapters: true }
   const before = (await call('jobs')).length
-  assert.deepEqual(
-    (await call('batches/plan', batch)).map((b) => b.plan.copy),
-    [true, false],
-  )
+  const batchPlans = await call('batches/plan', batch)
+  assert.deepEqual(batchPlans.map((b) => b.plan.copy), [true, false])
+  assert.ok(batchPlans.every(({ plan }) => plan.estimate.seconds[0] > 0 && plan.estimate.bytes[0] > 0))
   await call('batches', batch, 409)
   await call('batches', { ...batch, groups: [groups[0], groups[0]] }, 400)
   await call(

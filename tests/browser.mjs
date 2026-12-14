@@ -65,6 +65,10 @@ try {
       throw err
     })
   await page.waitForSelector('.start:enabled')
+  const forecast = page.locator('.forecast')
+  await forecast.getByText('预计耗时').waitFor()
+  const originalSize = await forecast.locator('strong').last().innerText()
+  assert.match(originalSize, /约 .*B/)
   assert.equal(peak, 3)
   await page.waitForFunction(
     () =>
@@ -129,6 +133,7 @@ try {
   await action('重做').click()
   await action('应用剪辑').click()
   await page.getByText(/已精确裁剪/).waitFor()
+  assert.notEqual(await forecast.locator('strong').last().innerText(), originalSize)
   await page.reload({ waitUntil: 'networkidle' })
   await page.getByText(/已精确裁剪/).waitFor()
   await page.locator('.clip-name img').first().click()
@@ -273,6 +278,8 @@ try {
   await multi.getByText('智能分组',{exact:true}).click()
   const batch=multi.locator('.batch-body')
   await batch.locator('.decision').nth(1).waitFor()
+  await multi.getByText('整批预计耗时').waitFor()
+  assert.equal(await batch.locator('.estimate-line').count(), 2)
   assert.equal(await batch.locator('.unmatched .entry').count(),1)
   await batch.locator('.unmatched select').selectOption('0')
   await batch.locator('.filename input').first().fill('本周合集')

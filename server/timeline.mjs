@@ -36,7 +36,13 @@ export function segments(files, ranges, maxSegments) {
     }
     return output.map(({ start, end }) => {
       if (start === 0 && end === duration) return file
-      return { ...file, seek: start, trimmed: true, info: { ...file.info, duration: end - start } }
+      return {
+        ...file,
+        seek: start,
+        trimmed: true,
+        sourceDuration: duration,
+        info: { ...file.info, duration: end - start },
+      }
     })
   })
 }

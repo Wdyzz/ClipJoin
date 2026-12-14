@@ -78,6 +78,7 @@ try {
     await page.getByRole('button', { name: '极速导入', exact: true }).click()
   } else await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles([sample, duplicate])
   await page.locator('.clip').nth(1).waitFor()
+  await page.locator('.forecast').getByText('预计成品大小').waitFor()
   await page.getByRole('button', { name: 'WebM', exact: true }).click()
   await page.locator('.inspect-trigger').click()
   await page.getByText('抽查完成，未修改原片').waitFor()

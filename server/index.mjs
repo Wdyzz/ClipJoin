@@ -19,6 +19,7 @@ import { createAnalyzer } from './analyze.mjs'
 import { inspectRoute } from './inspect.mjs'
 import { dropFeatures, EDGE, loadAudio, loadVideo } from './features.mjs'
 import { plan, filename, check } from './plan.mjs'
+import { estimate } from './estimate.mjs'
 import { capacity, diskSpace, MiB } from './capacity.mjs'
 import { groupClips } from './groups.mjs'
 import { chapterList } from './chapters.mjs'
@@ -552,7 +553,11 @@ export async function startService(shell) {
     await forget(f)
     res.sendStatus(204)
   })
-  app.post('/api/plan', (req, res) => res.json(selection(req).preview))
+  function forecast(req, { clips, preview }) {
+    if (!preview.blocked) preview.estimate = estimate(clips, preview, jobs.values(), req.owner)
+    return preview
+  }
+  app.post('/api/plan', (req, res) => res.json(forecast(req, selection(req))))
   app.post('/api/inspect', inspectRoute(selection, devices))
   app.post('/api/groups', (req, res) => {
     const sources = sourcesFor(req, req.body?.ids)
@@ -677,7 +682,9 @@ export async function startService(shell) {
   }
   app.post('/api/batches/plan', (req, res) => {
     res.json(
-      batchItems(req, false).map(({ preview, name, chapters }) => ({ plan: preview, name, chapters })),
+      batchItems(req, false).map((item) => ({
+        plan: forecast(req, item), name: item.name, chapters: item.chapters,
+      })),
     )
   })
   async function enqueue(req, batch, retryId) {

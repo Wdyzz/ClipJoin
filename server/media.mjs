@@ -102,6 +102,7 @@ export async function probe(file, opts) {
       channels: s.channels,
       channel_layout: s.channel_layout,
       sample_rate: s.sample_rate, // keep original string like upstream a
+      bit_rate: s.bit_rate,
       duration: Number(s.duration || 0),
       language: s.tags?.language || (s.tags?.title ? String(s.tags.title).slice(0, 20) : ''),
       extradata_hash: s.extradata_hash,

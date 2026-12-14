@@ -15,6 +15,8 @@ import {
 import { api, type Clip, type Group, type Plan, type Chapter, type Job } from './api'
 import { edited, kept, stamp, type Ranges } from './timeline'
 import type { MarkMap } from './watermark'
+import MergeEstimate from './MergeEstimate.vue'
+import { batchEstimate } from './estimate'
 
 const props = defineProps<{
   clips: Clip[]
@@ -37,6 +39,12 @@ const matching = ref(false),
   checking = ref(false)
 const error = ref('')
 const plans = ref<{ name: string; plan: Plan; chapters?: Chapter[] }[]>([])
+const totalEstimate = computed(() =>
+  batchEstimate(
+    plans.value.map((p) => p.plan),
+    props.concurrency,
+  ),
+)
 const clipsById = new Map(props.clips.map((c) => [c.id, c]))
 const order = new Map(props.clips.map((c, i) => [c.id, i]))
 const clip = (id: string) => clipsById.get(id)!
@@ -260,6 +268,7 @@ async function submit() {
                     : '高质量转码 · ' + plans[i].plan.acceleration
             }}
             · {{ plans[i].plan.width }} × {{ plans[i].plan.height }} {{ plans[i].plan.reasons.join('，') }}
+            <MergeEstimate v-if="plans[i].plan.estimate" :estimate="plans[i].plan.estimate!" compact />
           </div>
         </section>
       </div>
@@ -276,6 +285,7 @@ async function submit() {
       <div v-else-if="plans.some((p) => p.plan.copyVideo)" class="problem">
         部分组仅转换音频，视频保留原画。
       </div>
+      <MergeEstimate v-if="ready && totalEstimate" :estimate="totalEstimate" batch />
       <div class="bottom">
         <span>{{
           checking
@@ -298,6 +308,9 @@ async function submit() {
   max-height: 65vh;
   overflow-y: auto;
   color: var(--ink);
+}
+.forecast {
+  margin: 8px 0 12px;
 }
 .toolbar,
 .modes,

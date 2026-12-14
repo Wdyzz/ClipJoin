@@ -43,6 +43,7 @@ import ClipList from './ClipList.vue'
 import HardwareMonitor from './HardwareMonitor.vue'
 import DesktopStatus from './DesktopStatus.vue'
 import InspectClips from './InspectClips.vue'
+import MergeEstimate from './MergeEstimate.vue'
 import { applyCuts, compact, edited, type Ranges } from './timeline'
 import TimelineEditor from './TimelineEditor.vue'
 import WatermarkEditor from './WatermarkEditor.vue'
@@ -272,6 +273,7 @@ function reset() {
   fallback.value = 'merged_' + Date.now()
 }
 let revision = 0
+const completed = ref(0)
 // Persist user-chosen output params so a page refresh doesn't reset them.
 watch(
   [nvPreset, hardware, format, mode, resolution, engine, width, height],
@@ -292,7 +294,7 @@ watch(
   },
   { flush: 'post' },
 )
-watch([options, busy], async () => {
+watch([options, busy, completed], async () => {
   const version = ++revision
   preview.value = undefined
   planError.value = ''
@@ -375,7 +377,10 @@ async function poll() {
     if (job.value?.id !== id) return
     job.value = state
     interrupted.value = false
-    if (prevStatus === 'running' && job.value.status === 'done') void cleanUpUsed()
+    if (prevStatus === 'running' && job.value.status === 'done') {
+      completed.value++
+      void cleanUpUsed()
+    }
   } catch (e) {
     if (job.value?.id !== id) return
     if ((e as Error).message.includes('过期')) {
@@ -822,6 +827,7 @@ async function copyShareUrl() {
               }}
             </div>
           </div>
+          <MergeEstimate v-if="!running && preview?.estimate" :estimate="preview.estimate" />
           <button v-if="!running" class="primary start" :disabled="!canStart" @click="start">
             <Combine />{{
               submitting

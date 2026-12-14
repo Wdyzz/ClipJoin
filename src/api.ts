@@ -67,7 +67,13 @@ export type HardwareSample = {
   disk: { read: number; write: number } | null
   ts: number
 }
+export type Estimate = {
+  seconds: [number, number]
+  bytes: [number, number]
+  samples: number
+}
 export type Plan = {
+  estimate?: Estimate
   format: string
   trimmed?: boolean
   duration: number
