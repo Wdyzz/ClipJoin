@@ -378,7 +378,8 @@ async function removeByIds(ids: string[]) {
         </div>
         <small v-if="!clips.length && limits" class="capacity">
           <template v-if="direct">
-            <span>拖放到此处会使用浏览器上传</span>
+            <span v-if="config?.desktopApp">拖放直读本地文件</span>
+            <span v-else>拖放到此处会使用浏览器上传</span>
             <span>磁盘可用 {{ bytes(limits.free) }}，最多添加 {{ limits.count }} 个视频</span>
           </template>
           <span v-else-if="stale">可用空间暂时无法更新，上传前会重新检查</span>
@@ -391,7 +392,7 @@ async function removeByIds(ids: string[]) {
           </template>
         </small>
         <button
-          v-if="config?.desktop && !clips.length"
+          v-if="config?.desktop && !config?.desktopApp && !clips.length"
           class="mode-link"
           :disabled="disabled"
           @click="browserMode = !browserMode"
@@ -403,7 +404,10 @@ async function removeByIds(ids: string[]) {
         <HardDrive />
         <span v-if="stale">可用空间暂时无法更新</span>
         <span v-else-if="!limits.slots">已达到 {{ limits.count }} 个视频的数量上限</span>
-        <span v-else-if="direct">磁盘可用 {{ bytes(limits.free) }} · 拖放会上传副本</span>
+        <span v-else-if="direct">
+          <template v-if="config?.desktopApp">拖放直读</template>
+          <template v-else>磁盘可用 {{ bytes(limits.free) }} · 拖放会上传副本</template>
+        </span>
         <span v-else-if="!limits.file" class="space-low">上传额度不足，请先释放磁盘空间或移除素材</span>
         <template v-else>
           <span>还可上传 {{ bytes(limits.remaining) }}</span>
@@ -411,7 +415,7 @@ async function removeByIds(ids: string[]) {
           <span>磁盘可用 {{ bytes(limits.free) }}</span>
         </template>
         <button
-          v-if="config?.desktop"
+          v-if="config?.desktop && !config?.desktopApp"
           class="mode-link"
           :disabled="disabled"
           @click="browserMode = !browserMode"

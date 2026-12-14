@@ -391,6 +391,14 @@ h2 .lucide {
   overflow: auto;
   max-height: 460px;
   font-size: 12px;
+  /* 桌面版隐藏滚动条但保留可滚动 */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.clip-table::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  background: transparent;
 }
 /* 桌面端两栏等高：列表占满卡片剩余空间，内部滚动。 */
 @media (min-width: 901px) {
